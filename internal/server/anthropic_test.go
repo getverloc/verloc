@@ -50,6 +50,33 @@ func TestAnthropicToOpenAIBasic(t *testing.T) {
 	}
 }
 
+func TestAnthropicToOpenAIInlineSystemMessages(t *testing.T) {
+	body := []byte(`{
+		"model": "wb/deepseek-ai/DeepSeek-V4.1-Flash-1017", "max_tokens": 64,
+		"system": "base instructions",
+		"messages": [
+			{"role":"user","content":"first"},
+			{"role":"system","content":"persistent instruction"},
+			{"role":"system","clear_at":"next_user_message","content":"expired instruction"},
+			{"role":"assistant","content":"reply"},
+			{"role":"user","content":"hey"},
+			{"role":"system","clear_at":"next_user_message","content":[{"type":"text","text":"latest instruction"}]}
+		]
+	}`)
+	chat, _, err := anthropicToOpenAI(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(chat["messages"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"content":"base instructions\n\npersistent instruction\n\nlatest instruction","role":"system"},{"content":"first","role":"user"},{"content":"reply","role":"assistant"},{"content":"hey","role":"user"}]`
+	if string(got) != want {
+		t.Fatalf("messages = %s; want %s", got, want)
+	}
+}
+
 func TestAnthropicToOpenAIContentBlocks(t *testing.T) {
 	body := []byte(`{
 		"model": "nv/test",

@@ -92,7 +92,13 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	for _, message := range req.Messages {
-		if _, err := anthropicMessageToOpenAI(message); err != nil {
+		var err error
+		if message.Role == "system" {
+			_, err = anthropicInlineSystem(message)
+		} else {
+			_, err = anthropicMessageToOpenAI(message)
+		}
+		if err != nil {
 			writeAnthropicError(w, http.StatusBadRequest, err.Error())
 			return
 		}

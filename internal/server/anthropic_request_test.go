@@ -349,6 +349,14 @@ func TestAnthropicCountValidationAndCleanup(t *testing.T) {
 	}
 }
 
+func TestAnthropicCountInlineSystemMessage(t *testing.T) {
+	s, _, key, _ := anthropicCountServer(t, clientKeyRequest{Name: "inline system"}, GatewayLimits{})
+	body := `{"model":"test","messages":[{"role":"user","content":"hey"},{"role":"system","content":[{"type":"text","text":"turn note"}]}]}`
+	if w := anthropicCountCall(t, s, key, body); w.Code != http.StatusOK {
+		t.Fatalf("token count rejected inline system message: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestAnthropicCountUsesFreshModelScope(t *testing.T) {
 	s, e, key, view := anthropicCountServer(t, clientKeyRequest{Name: "scope", MaxConcurrent: 1, AllowedModels: []string{"test"}}, GatewayLimits{MaxInFlight: 1})
 	r := anthropicCountRequest(t, s, key, io.NopCloser(strings.NewReader(anthropicCountBody)))

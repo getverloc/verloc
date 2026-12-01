@@ -39,6 +39,7 @@ type anthropicRequest struct {
 type anthropicMsg struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"` // string or block array
+	ClearAt string          `json:"clear_at"`
 }
 
 type anthropicTool struct {
@@ -130,16 +131,36 @@ func anthropicToOpenAI(body []byte) (map[string]any, *anthropicRequest, error) {
 		return nil, nil, errors.New("max_tokens is required and must be greater than zero")
 	}
 	out := map[string]any{"model": req.Model, "max_tokens": req.MaxTokens}
-	var messages []any
-	if system, ok := anthropicSystem(req.System); ok && system != "" {
-		messages = append(messages, map[string]any{"role": "system", "content": system})
+	// Keep one leading system message for chat backends that don't accept
+	// mid-conversation system roles. Never carry expired turn-scoped text forward.
+	var systemParts []string
+	if system, _ := anthropicSystem(req.System); system != "" {
+		systemParts = append(systemParts, system)
 	}
-	for i := range req.Messages {
-		converted, err := anthropicMessageToOpenAI(req.Messages[i])
+	lastUser := len(req.Messages) - 1
+	for lastUser >= 0 && req.Messages[lastUser].Role != "user" {
+		lastUser--
+	}
+	var messages []any
+	for i, message := range req.Messages {
+		if message.Role == "system" {
+			text, err := anthropicInlineSystem(message)
+			if err != nil {
+				return nil, nil, err
+			}
+			if text != "" && (message.ClearAt == "" || i > lastUser) {
+				systemParts = append(systemParts, text)
+			}
+			continue
+		}
+		converted, err := anthropicMessageToOpenAI(message)
 		if err != nil {
 			return nil, nil, err
 		}
 		messages = append(messages, converted...)
+	}
+	if len(systemParts) > 0 {
+		messages = append([]any{map[string]any{"role": "system", "content": strings.Join(systemParts, "\n\n")}}, messages...)
 	}
 	out["messages"] = messages
 	if len(req.StopSequences) > 0 {
@@ -204,7 +225,31 @@ func anthropicSystem(raw json.RawMessage) (string, bool) {
 	return sb.String(), true
 }
 
-// anthropicMessageToOpenAI converts one Anthropic message into zero or more
+// anthropicInlineSystem accepts only text. Chat completions cannot represent
+// Anthropic tool additions or removals embedded in a system message.
+func anthropicInlineSystem(m anthropicMsg) (string, error) {
+	if m.ClearAt != "" && m.ClearAt != "next_user_message" {
+		return "", errors.New("unsupported clear_at for system message")
+	}
+	var text string
+	if json.Unmarshal(m.Content, &text) == nil {
+		return text, nil
+	}
+	var blocks []anthropicContentBlock
+	if err := json.Unmarshal(m.Content, &blocks); err != nil {
+		return "", errors.New("system message content must be a string or an array of text blocks")
+	}
+	var out strings.Builder
+	for _, block := range blocks {
+		if block.Type != "text" {
+			return "", errors.New("system messages support only text blocks")
+		}
+		out.WriteString(block.Text)
+	}
+	return out.String(), nil
+}
+
+// anthropicMessageToOpenAI converts one Anthropic conversation turn into zero or more
 // OpenAI messages:
 //   - user text/image blocks → one user message (string or part array)
 //   - user tool_result blocks → one OpenAI tool message each; image-bearing
