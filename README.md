@@ -596,6 +596,45 @@ Keep the previous binary for recovery, but do not assume older binaries can read
 | `go vet ./...` | Run Go static checks |
 | `npm --prefix dashboard run dev` | Start Vite for UI development; use embedded same-origin mode for deployment checks |
 | `node scripts/sync-model-details.mjs` | Regenerate the embedded catalog from local catalog sources; not needed for dashboard-managed models |
+| `bun scripts/sync-agent-models.mjs` | Sync the live verloc catalog into local coding-agent model registries |
+
+### Coding-agent model sync
+
+`scripts/sync-agent-models.mjs` fetches `GET /v1/models` from the running gateway,
+excludes Clef and System One models, and replaces the verloc model list in each
+supported agent registry. It preserves credentials, provider options, defaults,
+fallback routes and non-verloc entries. Each modified file gets a
+`<file>.bak.agent-sync` backup.
+
+```sh
+bun scripts/sync-agent-models.mjs                 # apply
+bun scripts/sync-agent-models.mjs --dry-run       # preview counts only
+bun scripts/sync-agent-models.mjs --only=omp,pi   # selected adapters
+bun scripts/sync-agent-models.mjs --url=http://gateway:8787
+```
+
+The API key is read from `VERLOC_API_KEY` when set, otherwise reused from an
+existing agent registry. It is never printed. Run the script after adding or
+renaming models in verloc; restart any agent that caches its model list.
+
+| Agent | Mechanism | Notes |
+| --- | --- | --- |
+| OMP | `~/.omp/agent/models.yml` | Full model list; `omp models verloc` verifies |
+| Pi | `~/.pi/agent/models.json` | Full model list; `pi --list-models` verifies |
+| OpenCode | `~/.config/opencode/opencode.jsonc` | Full model list; restart the OpenCode server |
+| Goose | `~/.config/goose/custom_providers/custom_verloc.json` | Full model list |
+| Zero | `~/.config/zero/config.json` | One provider per model; `zero providers` verifies |
+| Claurst | `~/.config/claurst/settings.json` | Whitelist plus per-model overrides |
+| Crush | `~/.local/share/crush/crush.json` | `openai-compat` provider; `crush models` verifies |
+| Droid | `~/.factory/settings.json` | `customModels` array |
+| Zed | `~/.config/zed/settings.json` | `language_models.openai_compatible`; add the API key once in Zed |
+| Codex | `~/.codex/config.toml` + `verloc-<slug>.config.toml` | `codex -p verloc-<slug>`; export `VERLOC_API_KEY` |
+| Claude Code | live gateway discovery | Already enabled by `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; no static list |
+| Cline | `openai-native` provider | Run `cline auth --provider openai-native --apikey … --modelid … --baseurl …`; use `cline -m <id>` for other models |
+
+Amp, Poolside, Muse, Devin, Cursor, Hermes, mini-swe-agent and deepagents do not
+expose a full custom model catalog in their installed versions; the script
+reports them as unsupported rather than inventing fields.
 
 `internal/server/static/` is committed so a Go-only build can use the existing dashboard: `CGO_ENABLED=0 go build -o verloc ./cmd/verloc`. After frontend changes, rebuild assets and the binary; an old binary cannot pick up new assets from disk.
 
