@@ -44,6 +44,14 @@ type ReqRecord struct {
 	PriceSnapshot     *MediaPriceSnapshot  `json:"price_snapshot,omitempty"`
 	UpstreamRequestID string               `json:"upstream_request_id,omitempty"`
 	MediaTokens       *MediaTokenBreakdown `json:"media_tokens,omitempty"`
+	// Audio accounting (speech/transcription). Characters are exact from the
+	// client input (or the provider's billing unit); AudioSeconds is nil when
+	// the provider did not report a duration, and an explicit zero is a real
+	// zero-length clip.
+	Characters   uint64   `json:"characters,omitempty"`
+	AudioSeconds *float64 `json:"audio_seconds,omitempty"`
+	AudioBytes   int64    `json:"audio_bytes,omitempty"`
+	UsageSource  string   `json:"usage_source,omitempty"`
 }
 
 type RequestAttempt struct {
@@ -78,8 +86,9 @@ func sanitizeRecord(r ReqRecord) ReqRecord {
 	}
 	if !r.UsageKnown {
 		r.TokIn, r.TokOut, r.TokCache = 0, 0, 0
-		// Media counts or provider-reported cost can be known without tokens.
-		if !strings.HasPrefix(r.Endpoint, "images") && r.Endpoint != "embeddings" {
+		// Media counts, audio usage, or provider-reported cost can be known
+		// without tokens.
+		if !strings.HasPrefix(r.Endpoint, "images") && r.Endpoint != "embeddings" && !strings.HasPrefix(r.Endpoint, "audio/") {
 			r.CostKnown = false
 		}
 	}

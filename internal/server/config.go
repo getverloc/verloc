@@ -154,6 +154,10 @@ type GatewayLimits struct {
 	MaxInFlight              int   `json:"max_in_flight"`
 	MaxQueued                int   `json:"max_queued"`
 	StreamIdleTimeoutSeconds int   `json:"stream_idle_timeout_seconds"`
+	// MaxAudioBodyBytes caps speech/transcription uploads, which carry audio
+	// files rather than JSON. It is separate so raising it never loosens the
+	// chat body cap.
+	MaxAudioBodyBytes int64 `json:"max_audio_body_bytes,omitempty"`
 	// MaxConcurrentHedges caps the total number of in-flight speculative hedge
 	// attempts across the gateway. 0 (default) auto-derives max(1, MaxInFlight/4).
 	MaxConcurrentHedges int `json:"max_concurrent_hedges,omitempty"`
@@ -181,6 +185,9 @@ func (l *GatewayLimits) applyDefaults() {
 	if l.StreamIdleTimeoutSeconds == 0 {
 		l.StreamIdleTimeoutSeconds = 120
 	}
+	if l.MaxAudioBodyBytes == 0 {
+		l.MaxAudioBodyBytes = 25 << 20
+	}
 }
 
 // Validate accepts omitted (zero) defaults but rejects unsafe explicit values.
@@ -197,6 +204,7 @@ func (l GatewayLimits) Validate() error {
 		{"max_in_flight", int64(l.MaxInFlight), 4096},
 		{"max_queued", int64(l.MaxQueued), 16384},
 		{"stream_idle_timeout_seconds", int64(l.StreamIdleTimeoutSeconds), 600},
+		{"max_audio_body_bytes", l.MaxAudioBodyBytes, 64 << 20},
 	} {
 		if bound.n < 1 || bound.n > bound.max {
 			return fmt.Errorf("%s must be between 1 and %d", bound.name, bound.max)
@@ -233,6 +241,10 @@ type ModelMeta struct {
 	// rates and opt-in provider-reported USD cost without changing chat prices.
 	PricingImage  *float64      `json:"pricing_image,omitempty"`
 	ImagePrices   *ImagePricing `json:"image_prices,omitempty"`
+	// Voice rates are USD per 1M characters (speech) and USD per audio second
+	// (transcription). Nil is unknown; an explicit zero is free.
+	PricingPerMillionChars *float64 `json:"pricing_per_million_chars,omitempty"`
+	PricingPerSecond       *float64 `json:"pricing_per_audio_second,omitempty"`
 	PricingKnown  *bool         `json:"pricing_known,omitempty"`
 	PricingFields []string      `json:"pricing_fields,omitempty"`
 	// Routing configures opt-in adaptive routing / speculative hedging for this model.
@@ -380,8 +392,8 @@ func (c *Config) resolveBackends() (map[string]*backend, error) {
 			if p == nil {
 				continue
 			}
-			if p.APIFormat != "" && p.APIFormat != "openai" && p.APIFormat != "systemone" {
-				return nil, fmt.Errorf("provider %q api_format must be openai or systemone", name)
+			if p.APIFormat != "" && p.APIFormat != "openai" && p.APIFormat != "systemone" && p.APIFormat != "fish" && p.APIFormat != "elevenlabs" {
+				return nil, fmt.Errorf("provider %q api_format must be openai, systemone, fish, or elevenlabs", name)
 			}
 			if len(p.Keys) == 0 && !p.NoAuth && !p.Disabled {
 				return nil, fmt.Errorf("provider %q has no keys", name)
@@ -397,12 +409,7 @@ func (c *Config) resolveBackends() (map[string]*backend, error) {
 				synthesizeCLI: p.SynthesizeCLIHeaders,
 				maxTokens:     p.MaxTokens,
 			}
-			if b.authHeader == "" {
-				b.authHeader = "Authorization"
-			}
-			if b.authFormat == "" {
-				b.authFormat = "Bearer %s"
-			}
+			b.authHeader, b.authFormat = defaultProviderAuth(b.apiFormat, b.authHeader, b.authFormat)
 			strip := true
 			if p.StripReasoningContent != nil {
 				strip = *p.StripReasoningContent
@@ -480,6 +487,29 @@ func (c *Config) resolveBackends() (map[string]*backend, error) {
 	}
 
 	return out, nil
+}
+
+// defaultProviderAuth fills the credential header defaults for a provider.
+// ElevenLabs authenticates with "xi-api-key: <key>"; a Bearer prefix on that
+// header is rejected upstream, so the format is "%s" unless the provider
+// explicitly configured one.
+func defaultProviderAuth(apiFormat, header, format string) (string, string) {
+	if apiFormat == "elevenlabs" {
+		if header == "" {
+			header = "xi-api-key"
+		}
+		if format == "" {
+			format = "%s"
+		}
+		return header, format
+	}
+	if header == "" {
+		header = "Authorization"
+	}
+	if format == "" {
+		format = "Bearer %s"
+	}
+	return header, format
 }
 
 func primaryTarget(c *Config, mapped string) RouteTarget {

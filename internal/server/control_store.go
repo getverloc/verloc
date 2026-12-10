@@ -450,6 +450,9 @@ func prepareControlConfig(cfg *Config, importCatalog bool) (*Config, error) {
 			if err := validateImagePricing(meta.ImagePrices); err != nil {
 				return nil, err
 			}
+			if err := validateVoicePricing(meta.PricingPerMillionChars, meta.PricingPerSecond); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for id := range out.ModelRoutes {

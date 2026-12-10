@@ -39,11 +39,14 @@ func mediaOperation(endpoint string) string {
 }
 
 // modelSupportsOperation treats an empty operation list as "every standard
-// operation" so existing model records keep working unchanged.
+// operation" so existing model records keep working unchanged. Voice
+// operations (speech, transcription) are opt-in: an empty list never
+// authorizes them, because an ordinary chat model would otherwise be offered
+// on /v1/audio/*.
 func modelSupportsOperation(cfg *Config, model, operation string) bool {
 	meta := cfg.ModelMeta[model]
 	if meta == nil || len(meta.Operations) == 0 {
-		return true
+		return operation != "speech" && operation != "transcription"
 	}
 	for _, op := range meta.Operations {
 		if op == operation {
@@ -211,11 +214,11 @@ func rewriteMultipartModel(raw []byte, contentType, model string) ([]byte, strin
 	return buf.Bytes(), mw.FormDataContentType(), nil
 }
 
-// mediaRetryable is narrower for images: a 5xx or timeout may mean the
-// provider already accepted (and billed) the generation, so only statuses
-// that prove rejection before work started are retried.
+// mediaRetryable is narrower for images and voice operations: a 5xx or timeout
+// may mean the provider already accepted (and billed) the work, so only
+// statuses that prove rejection before work started are retried.
 func mediaRetryable(status int, operation string) bool {
-	if operation == "images" {
+	if operation == "images" || operation == "speech" || operation == "transcription" {
 		switch status {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired, http.StatusTooManyRequests:
 			return true

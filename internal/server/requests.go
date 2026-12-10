@@ -138,7 +138,7 @@ func decodeCursor(v string) (int64, int64, error) {
 
 const summarySQL = `COUNT(*),COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
  COALESCE(SUM(tok_in),0),COALESCE(SUM(tok_out),0),COALESCE(SUM(tok_cache),0),
- COALESCE(SUM(cost),0),COALESCE(SUM(CASE WHEN usage_known=0 THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(cost),0),COALESCE(SUM(CASE WHEN usage_known=0 AND endpoint NOT IN ('audio/speech','audio/transcriptions') THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN cost_known=0 THEN 1 ELSE 0 END),0),COALESCE(AVG(lat_ms),0),
  COALESCE(AVG(CASE WHEN ttft_ms>0 THEN ttft_ms END),0),
  COALESCE(SUM(CASE WHEN images_known=1 THEN images ELSE 0 END),0),
@@ -198,7 +198,7 @@ func foldRequestsSummaryWhere(ctx context.Context, tx *sql.Tx, f RequestFilter, 
 		COALESCE(SUM(tok_out),0),
 		COALESCE(SUM(tok_cache),0),
 		COALESCE(SUM(cost),0),
-		COALESCE(SUM(CASE WHEN usage_known=0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN usage_known=0 AND endpoint NOT IN ('audio/speech','audio/transcriptions') THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN cost_known=0 THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(lat_ms),0),
 		COALESCE(SUM(CASE WHEN ttft_ms>0 THEN ttft_ms ELSE 0 END),0),
@@ -426,7 +426,7 @@ func requestFilter(values url.Values) (RequestFilter, error) {
 	f := RequestFilter{Model: values.Get("model"), Backend: values.Get("backend"), ClientKeyID: values.Get("client_key_id"), Status: values.Get("status"), Q: values.Get("q"), Cursor: values.Get("cursor"), Limit: 100}
 	f.Endpoint = values.Get("endpoint")
 	switch f.Endpoint {
-	case "", "unknown", "chat", "responses", "systemone", "embeddings", "images", "images/generations", "images/edits":
+	case "", "unknown", "chat", "responses", "systemone", "embeddings", "images", "images/generations", "images/edits", "audio/speech", "audio/transcriptions":
 	default:
 		return f, errors.New("invalid endpoint")
 	}

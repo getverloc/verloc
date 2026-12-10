@@ -60,6 +60,7 @@ func (s *Server) handlePricing(w http.ResponseWriter, r *http.Request) {
 	identity := ClientIdentityFromRequest(r)
 	pricing := make(map[string]*pricingPer1M, len(cfg.ModelMap))
 	images := map[string]any{}
+	audio := map[string]any{}
 	for id := range cfg.ModelMap {
 		if !managementModelAvailable(cfg, id) || identity != nil && !identity.AllowsModel(id) {
 			continue
@@ -69,11 +70,16 @@ func (s *Server) handlePricing(w http.ResponseWriter, r *http.Request) {
 			p := model.PricingPerMillion
 			pricing[id] = &p
 		}
-		if meta := cfg.ModelMeta[id]; meta != nil && (meta.PricingImage != nil || meta.ImagePrices != nil) {
-			images[id] = map[string]any{"per_image": meta.PricingImage, "rates": meta.ImagePrices, "currency": "USD"}
+		if meta := cfg.ModelMeta[id]; meta != nil {
+			if meta.PricingImage != nil || meta.ImagePrices != nil {
+				images[id] = map[string]any{"per_image": meta.PricingImage, "rates": meta.ImagePrices, "currency": "USD"}
+			}
+			if meta.PricingPerMillionChars != nil || meta.PricingPerSecond != nil {
+				audio[id] = map[string]any{"per_million_chars": meta.PricingPerMillionChars, "per_audio_second": meta.PricingPerSecond, "currency": "USD"}
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "per": "1M tokens", "currency": "USD", "data": pricing, "images": images})
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "per": "1M tokens", "currency": "USD", "data": pricing, "images": images, "audio": audio})
 }
 
 // Liveness is public and deliberately contains no provider or credential data.

@@ -1,11 +1,58 @@
 import type { AdminModel, ImagePricing, ModelHint } from '../../api';
 
+export type ProviderAPIFormat = 'openai' | 'systemone' | 'fish' | 'elevenlabs';
+
+export const API_FORMAT_LABELS: Record<ProviderAPIFormat, string> = {
+  openai: 'OpenAI-compatible',
+  systemone: 'System One (typed questions)',
+  fish: 'Fish Audio (native voice)',
+  elevenlabs: 'ElevenLabs (native voice)',
+};
+
+export const API_FORMAT_BADGE_LABELS: Record<ProviderAPIFormat, string> = {
+  openai: 'OpenAI',
+  systemone: 'System One',
+  fish: 'Fish Audio',
+  elevenlabs: 'ElevenLabs',
+};
+
+export function parseAPIFormat(value: string | null | undefined): ProviderAPIFormat {
+  if (value === 'systemone' || value === 'fish' || value === 'elevenlabs') return value;
+  return 'openai';
+}
+
+export const SUPPORTED_MODEL_KINDS = ['chat', 'images', 'embeddings', 'systemone', 'speech', 'transcription'] as const;
+
+export function isSupportedModelKind(kind?: string): boolean {
+  return !!kind && (SUPPORTED_MODEL_KINDS as readonly string[]).includes(kind);
+}
+
+export function formatModelKindLabel(kind?: string, style: 'short' | 'detail' = 'short'): string {
+  switch (kind) {
+    case 'images':
+      return style === 'detail' ? 'image generation' : 'image';
+    case 'embeddings':
+      return style === 'detail' ? 'embeddings' : 'embedding';
+    case 'chat':
+      return 'chat';
+    case 'systemone':
+      return 'System One';
+    case 'speech':
+      return style === 'detail' ? 'speech (TTS)' : 'speech';
+    case 'transcription':
+      return style === 'detail' ? 'transcription (STT)' : 'transcription';
+    default:
+      if (kind) return `unsupported / ${kind}`;
+      return style === 'detail' ? 'kind not detected' : 'kind unknown';
+  }
+}
+
 export type ProviderPreset = {
   id: string;
   label: string;
   name: string;
   base_url: string;
-  api_format: 'openai' | 'systemone';
+  api_format: ProviderAPIFormat;
   no_auth?: boolean;
   synthesize_cli_headers?: boolean;
   strip_reasoning_content?: boolean;
@@ -36,20 +83,22 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   { id: 'zenmux', label: 'ZenMux', name: 'zenmux', base_url: 'https://zenmux.ai/api/v1', api_format: 'openai', strip_reasoning_content: true },
   { id: 'opencode', label: 'OpenCode Zen (keyless)', name: 'opencode', base_url: 'https://opencode.ai/zen/v1', api_format: 'openai', no_auth: true, synthesize_cli_headers: true, strip_reasoning_content: false },
   { id: 'typesafe', label: 'TypeSafe (System One)', name: 'typesafe', base_url: 'https://api.typesafe.ai/v1', api_format: 'systemone', strip_reasoning_content: true },
+  { id: 'fish', label: 'Fish Audio', name: 'fish', base_url: 'https://api.fish.audio', api_format: 'fish', strip_reasoning_content: true },
+  { id: 'elevenlabs', label: 'ElevenLabs', name: 'elevenlabs', base_url: 'https://api.elevenlabs.io', api_format: 'elevenlabs', strip_reasoning_content: true },
   { id: 'ollama-cloud', label: 'Ollama Cloud', name: 'ollama', base_url: 'https://ollama.com/v1', api_format: 'openai', strip_reasoning_content: true },
   { id: 'ollama-local', label: 'Ollama (Local / LAN)', name: 'ollama', base_url: 'http://127.0.0.1:11434/v1', api_format: 'openai', no_auth: true, allow_private_upstreams: true, strip_reasoning_content: true },
 ] as const;
 
 export type WizMeta = {
   dn: string; description: string; owned_by: string; tags: string[];
-  pi: string; po: string; pc: string; piImage: string; ctx: string; mx: string; src: string;
+  pi: string; po: string; pc: string; piImage: string; piChars: string; piSecond: string; ctx: string; mx: string; src: string;
   kind: string; ops: string[]; imagePrices?: ImagePricing;
   modalities?: AdminModel['modalities']; attachment?: boolean; reasoning?: boolean; temperature?: boolean;
 };
 
 export const emptyMeta = (upstream: string): WizMeta => ({
   dn: upstream, description: '', owned_by: '', tags: [],
-  pi: '', po: '', pc: '', piImage: '', ctx: '', mx: '', src: '', kind: '', ops: [],
+  pi: '', po: '', pc: '', piImage: '', piChars: '', piSecond: '', ctx: '', mx: '', src: '', kind: '', ops: [],
 });
 
 function existingPrefixes(providers: { name: string }[], models: { id: string }[]): Set<string> {
@@ -115,6 +164,8 @@ export function findCatalogMatch(upstream: string, models: AdminModel[], backend
     model.pricing_input === first.pricing_input && model.pricing_output === first.pricing_output &&
     model.pricing_cache === first.pricing_cache &&
     (model.pricing_image ?? null) === (first.pricing_image ?? null) &&
+    (model.pricing_per_million_chars ?? null) === (first.pricing_per_million_chars ?? null) &&
+    (model.pricing_per_audio_second ?? null) === (first.pricing_per_audio_second ?? null) &&
     model.kind === first.kind &&
     JSON.stringify(model.image_prices) === JSON.stringify(first.image_prices) &&
     JSON.stringify(model.operations || []) === JSON.stringify(first.operations || []) &&
@@ -132,6 +183,8 @@ export function metaFromMatch(upstream: string, match: AdminModel | null): WizMe
     po: hasPriceField(match, 'output') ? String(match.pricing_output) : '',
     pc: hasPriceField(match, 'cache_read') ? String(match.pricing_cache) : '',
     piImage: match.pricing_image != null ? String(match.pricing_image) : '',
+    piChars: match.pricing_per_million_chars != null ? String(match.pricing_per_million_chars) : '',
+    piSecond: match.pricing_per_audio_second != null ? String(match.pricing_per_audio_second) : '',
     imagePrices: match.image_prices,
     kind: match.kind || (match.operations?.length === 1 ? match.operations[0] : ''),
     ops: match.operations || [],
@@ -152,6 +205,8 @@ export function metaFromHint(upstream: string, hint: ModelHint): WizMeta {
     po: hint.pricing_output !== undefined ? String(hint.pricing_output) : '',
     pc: hint.pricing_cache !== undefined ? String(hint.pricing_cache) : '',
     piImage: hint.pricing_image !== undefined ? String(hint.pricing_image) : '',
+    piChars: '',
+    piSecond: '',
     imagePrices: hint.image_prices,
     kind: hint.type || (hint.operations?.length === 1 ? hint.operations[0] : ''),
     ops: hint.operations || [],
@@ -170,6 +225,8 @@ export function fillMetaGaps(upstream: string, current: WizMeta, hint: WizMeta):
     tags: current.tags.length ? current.tags : hint.tags,
     pi: current.pi || hint.pi, po: current.po || hint.po, pc: current.pc || hint.pc,
     piImage: current.piImage || hint.piImage,
+    piChars: current.piChars || hint.piChars,
+    piSecond: current.piSecond || hint.piSecond,
     imagePrices: current.imagePrices || hint.imagePrices,
     kind: current.kind || hint.kind,
     ops: current.ops.length ? current.ops : hint.ops,
@@ -190,7 +247,8 @@ export function hasPriceField(model: AdminModel, field: string): boolean {
 export function fillModelDraftGaps<T extends {
   name?: string; description?: string; owned_by?: string; tags_text: string;
   context_window?: string; max_tokens?: string; pricing_input?: string; pricing_output?: string;
-  pricing_cache?: string; pricing_image?: string; image_prices?: ImagePricing; operations?: string[];
+  pricing_cache?: string; pricing_image?: string; pricing_per_million_chars?: string; pricing_per_audio_second?: string;
+  image_prices?: ImagePricing; operations?: string[];
   modalities?: AdminModel['modalities']; attachment?: boolean; reasoning?: boolean; temperature?: boolean;
 }>(current: T, meta: WizMeta): T {
   return {
@@ -199,6 +257,8 @@ export function fillModelDraftGaps<T extends {
     context_window: current.context_window || meta.ctx, max_tokens: current.max_tokens || meta.mx,
     pricing_input: current.pricing_input || meta.pi, pricing_output: current.pricing_output || meta.po,
     pricing_cache: current.pricing_cache || meta.pc, pricing_image: current.pricing_image || meta.piImage,
+    pricing_per_million_chars: current.pricing_per_million_chars || meta.piChars,
+    pricing_per_audio_second: current.pricing_per_audio_second || meta.piSecond,
     image_prices: current.image_prices ?? meta.imagePrices,
     operations: current.operations ?? (meta.ops.length ? meta.ops : undefined),
     modalities: { ...meta.modalities, ...current.modalities },

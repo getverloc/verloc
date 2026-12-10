@@ -62,7 +62,8 @@ func (h *hourAnalyticsAcc) addRow(
 	if !ok {
 		errN = 1
 	}
-	if !usageKnown {
+	// Audio endpoints bill characters or audio seconds, never tokens.
+	if !usageKnown && endpoint != "audio/speech" && endpoint != "audio/transcriptions" {
 		unkUsage = 1
 	}
 	if !costKnown {

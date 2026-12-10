@@ -342,6 +342,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /images/generations", s.handleImageGenerations)
 	mux.HandleFunc("POST /v1/images/edits", s.handleImageEdits)
 	mux.HandleFunc("POST /images/edits", s.handleImageEdits)
+	mux.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
+	mux.HandleFunc("POST /audio/speech", s.handleAudioSpeech)
+	mux.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
+	mux.HandleFunc("POST /audio/transcriptions", s.handleAudioTranscriptions)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /models", s.handleModels)
 	mux.HandleFunc("GET /v1/pricing", s.handlePricing)
@@ -407,6 +411,9 @@ func (s *Server) Handler() http.Handler {
 			p == "/v1/embeddings" || p == "/embeddings" || p == "/v1/images/generations" || p == "/images/generations" || p == "/v1/images/edits" || p == "/images/edits" {
 			maxBody = s.runtime().cfg.Limits.MaxBodyBytes
 		}
+		if p == "/v1/audio/speech" || p == "/audio/speech" || p == "/v1/audio/transcriptions" || p == "/audio/transcriptions" {
+			maxBody = s.runtime().cfg.Limits.MaxAudioBodyBytes
+		}
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		}
@@ -430,7 +437,8 @@ func (s *Server) Handler() http.Handler {
 			}
 			admin.ServeHTTP(w, r)
 		case strings.HasPrefix(p, "/v1/"), p == "/models", p == "/pricing", p == "/chat/completions", p == "/responses", p == "/systemone", p == "/messages", strings.HasPrefix(p, "/messages/count_tokens"),
-			p == "/embeddings", p == "/images/generations", p == "/images/edits":
+			p == "/embeddings", p == "/images/generations", p == "/images/edits",
+			p == "/audio/speech", p == "/audio/transcriptions":
 			if client == nil {
 				writeErr(w, http.StatusUnauthorized, "gateway API key required")
 				return
@@ -454,6 +462,9 @@ var gzipSkipPaths = map[string]bool{
 	// and buffers the whole response for no useful gain.
 	"/v1/images/generations": true, "/images/generations": true,
 	"/v1/images/edits": true, "/images/edits": true,
+	// Audio is already compressed and must stream byte-for-byte.
+	"/v1/audio/speech": true, "/audio/speech": true,
+	"/v1/audio/transcriptions": true, "/audio/transcriptions": true,
 }
 
 // gzipWriterPool reuses *gzip.Writer instances (~800 KB deflate state each)

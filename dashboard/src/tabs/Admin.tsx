@@ -9,7 +9,7 @@ import { useProviderEditor } from '../components/admin/useProviderEditor';
 import { ModelEditor } from '../components/admin/ModelEditor';
 import { useModelEditor } from '../components/admin/useModelEditor';
 import { OnboardingWizard } from '../components/admin/OnboardingWizard';
-import type { PendingConfirm } from '../components/admin/shared';
+import { API_FORMAT_BADGE_LABELS, formatModelKindLabel, parseAPIFormat, type PendingConfirm } from '../components/admin/shared';
 import { toast } from 'sonner';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -265,7 +265,7 @@ export default function Admin({ state, section }: TabProps & { section: Section 
                               <div className="mt-2 break-all text-[11px] leading-relaxed text-muted-foreground">{p.base_url}</div>
                               <div className="mt-3 flex flex-wrap gap-1.5">
                                 <Badge variant="outline">{p.model_count} models</Badge>
-                                {p.api_format === 'systemone' && <Badge variant="outline">System One</Badge>}
+                                {p.api_format && p.api_format !== 'openai' && <Badge variant="outline">{API_FORMAT_BADGE_LABELS[parseAPIFormat(p.api_format)]}</Badge>}
                                 {p.no_auth && <Badge variant="outline" className="border-chart-2/40 text-chart-2">keyless</Badge>}
                                 {p.max_tokens > 0 && <Badge variant="outline">cap {p.max_tokens}</Badge>}
                                 {p.max_in_flight && p.max_in_flight > 0 ? <Badge variant="outline" className="border-chart-3/40 text-chart-3">bulkhead {p.max_in_flight}</Badge> : null}
@@ -417,6 +417,8 @@ export default function Admin({ state, section }: TabProps & { section: Section 
                       const priceBits: string[] = [];
                       if (m.pricing_known) priceBits.push(m.kind === 'embeddings' ? `${m.pricing_input} in · $/1M tokens` : `${m.pricing_input} in / ${m.pricing_output} out · $/1M tokens`);
                       if (m.pricing_image != null) priceBits.push(`$${m.pricing_image} / image`);
+                      if (m.pricing_per_million_chars != null) priceBits.push(`$${m.pricing_per_million_chars} / 1M chars`);
+                      if (m.pricing_per_audio_second != null) priceBits.push(`$${m.pricing_per_audio_second} / audio sec`);
                       if (priceBits.length === 0 && m.image_prices?.variants?.length) {
                         priceBits.push(`${m.image_prices.variants.length} image price variant${m.image_prices.variants.length === 1 ? '' : 's'}`);
                       }
@@ -438,7 +440,7 @@ export default function Admin({ state, section }: TabProps & { section: Section 
                               <div className="mt-1 break-words text-[11px] text-muted-foreground">{m.name || m.upstream}</div>
                               <div className="mt-3 flex flex-wrap gap-1.5">
                                 <Badge variant="outline" className="border-chart-2/40 font-normal normal-case text-chart-2">
-                                  {m.kind === 'images' ? 'image' : m.kind === 'embeddings' ? 'embedding' : m.kind === 'chat' ? 'chat' : m.kind === 'systemone' ? 'System One' : m.operations?.length ? m.operations.join(' + ') : 'kind unknown / unrestricted'}
+                                  {m.kind ? formatModelKindLabel(m.kind) : m.operations?.length ? m.operations.join(' + ') : 'kind unknown / unrestricted'}
                                 </Badge>
                                 <Badge variant="outline" className={priceBits.length ? 'border-chart-4/30 text-chart-4 font-normal normal-case' : 'border-edge-600 text-muted-foreground font-normal normal-case'}>
                                   {priceLabel}

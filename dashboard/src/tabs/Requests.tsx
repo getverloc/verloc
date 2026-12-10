@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Inbox, Info } from 'lucide-react';
-import { getRequests, fmtInt, fmtMoney, fmtTokens, fmtMs, fmtDateTime, type RequestPage, type TabProps, type ReqRecord } from '../api';
+import { getRequests, fmtBytes, fmtInt, fmtMoney, fmtTokens, fmtMs, fmtDateTime, type RequestPage, type TabProps, type ReqRecord } from '../api';
 import { HistoryFilters } from '../components/HistoryFilters';
 import { useHistoryFilters } from '../useHistoryFilters';
 import { InlineError, KpiCard } from '../components/charts/shared';
@@ -26,6 +26,21 @@ function outcomeLabel(r: ReqRecord): string {
   return r.outcome || (r.ok ? 'completed' : 'failed');
 }
 
+function formatAudioUsage(r: ReqRecord): string | null {
+  if (r.endpoint === 'audio/speech') {
+    if (r.characters != null) return `${fmtInt(r.characters)} chars`;
+    if (r.audio_bytes != null && r.audio_bytes > 0) return fmtBytes(r.audio_bytes);
+    return null;
+  }
+  if (r.endpoint === 'audio/transcriptions') {
+    if (r.audio_seconds != null) return `${r.audio_seconds.toFixed(2)}s`;
+    return null;
+  }
+  if (r.characters != null) return `${fmtInt(r.characters)} chars`;
+  if (r.audio_seconds != null) return `${r.audio_seconds.toFixed(2)}s`;
+  if (r.audio_bytes != null && r.audio_bytes > 0) return fmtBytes(r.audio_bytes);
+  return null;
+}
 
 function SkeletonRows({ rows = 8 }: { rows?: number }) {
   return (
@@ -47,6 +62,19 @@ function SkeletonRows({ rows = 8 }: { rows?: number }) {
 }
 
 function RequestDetail({ record }: { record: ReqRecord }) {
+  const isAudio = !!record.endpoint?.startsWith('audio/');
+  const audioMeta: [string, string][] = isAudio ? [
+    ...(record.endpoint === 'audio/speech' || record.characters != null
+      ? [['Billed characters', record.characters != null ? fmtInt(record.characters) : 'Unknown'] as [string, string]]
+      : []),
+    ...(record.endpoint === 'audio/speech' || (record.audio_bytes != null && record.audio_bytes > 0)
+      ? [['Audio bytes', record.audio_bytes != null ? fmtBytes(record.audio_bytes) : 'Unknown'] as [string, string]]
+      : []),
+    ...(record.endpoint === 'audio/transcriptions' || record.audio_seconds != null
+      ? [['Audio seconds', record.audio_seconds != null ? `${record.audio_seconds.toFixed(2)}s` : 'Unknown'] as [string, string]]
+      : []),
+    ['Usage source', record.usage_source || 'Unknown'],
+  ] : [];
   const meta: [string, string][] = [
     ['Time', fmtDateTime(record.ts)],
     ['Endpoint', record.endpoint || 'Unknown / legacy'],
@@ -59,8 +87,9 @@ function RequestDetail({ record }: { record: ReqRecord }) {
     ['Upstream credential (masked)', record.key || '—'],
     ['Latency', fmtMs(record.lat_ms)],
     ['TTFT', fmtMs(record.ttft_ms)],
-    ['Input / output / cached input (subset)', record.usage_known ? `${fmtTokens(record.tok_in)} / ${fmtTokens(record.tok_out)} / ${fmtTokens(record.tok_cache)}` : 'Unknown'],
+    ...(!isAudio ? [['Input / output / cached input (subset)', record.usage_known ? `${fmtTokens(record.tok_in)} / ${fmtTokens(record.tok_out)} / ${fmtTokens(record.tok_cache)}` : 'Unknown'] as [string, string]] : []),
     ...(record.endpoint?.startsWith('images') ? [['Generated images', record.images_known ? String(record.images ?? 0) : 'Unknown'] as [string, string]] : []),
+    ...audioMeta,
     ['Cost', record.cost_known ? fmtMoney(record.cost) : 'Unknown'],
     ['Cost source', record.cost_source || (record.cost_known ? 'Calculated (legacy)' : 'Unknown')],
     ...(record.media_tokens ? [['Text / image input tokens', `${record.media_tokens.text_input} / ${record.media_tokens.image_input}`], ['Text / image output tokens', `${record.media_tokens.text_output} / ${record.media_tokens.image_output}`]] as [string, string][] : []),
@@ -74,7 +103,7 @@ function RequestDetail({ record }: { record: ReqRecord }) {
             <Badge variant={outcomeVariant(record.status)}>{record.status <= 0 ? 'No response' : record.status}</Badge>
             <Badge variant="secondary">{outcomeLabel(record)}</Badge>
             <Badge variant="outline">{record.endpoint || 'Unknown / legacy'}</Badge>
-            <Badge variant="outline">{record.stream ? 'Stream' : 'JSON'}</Badge>
+            <Badge variant="outline">{record.endpoint === 'audio/speech' ? 'Audio' : record.stream ? 'Stream' : 'JSON'}</Badge>
             {record.failover > 0 && <Badge variant="outline">Failover ×{record.failover}</Badge>}
           </div>
           <div className="grid grid-cols-3 gap-3 border-t border-edge-700 pt-4">
@@ -201,12 +230,19 @@ export default function Requests({ range, rangeAnchor }: TabProps) {
         <Table className="text-[11px] [&_td]:px-4 [&_td]:py-3 [&_th]:px-4 [&_th]:text-[10px] [&_th]:uppercase [&_th]:tracking-wider">
           <TableHeader>
             <TableRow>
-              <TableHead>Time / request</TableHead><TableHead>Model</TableHead><TableHead>Provider</TableHead><TableHead>Client</TableHead><TableHead>Outcome</TableHead><TableHead>Latency / TTFT</TableHead><TableHead>Tokens in / out</TableHead><TableHead className="text-right">Cost</TableHead>
+              <TableHead>Time / request</TableHead><TableHead>Model</TableHead><TableHead>Provider</TableHead><TableHead>Client</TableHead><TableHead>Outcome</TableHead><TableHead>Latency / TTFT</TableHead><TableHead>Usage</TableHead><TableHead className="text-right">Cost</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {busy && <SkeletonRows />}
-            {!busy && !error && data?.requests?.map((r) => (
+            {!busy && !error && data?.requests?.map((r) => {
+              const isAudio = !!r.endpoint?.startsWith('audio/');
+              const audioUsage = isAudio ? formatAudioUsage(r) : null;
+              const usageText = isAudio
+                ? (audioUsage ?? 'Unknown')
+                : (r.usage_known ? `${fmtTokens(r.tok_in)} / ${fmtTokens(r.tok_out)}` : 'Unknown');
+              const usageKnown = isAudio ? audioUsage !== null : !!r.usage_known;
+              return (
               <TableRow key={r.ts + r.id} className="cursor-pointer hover:bg-primary/5" onClick={() => setSelected(r)}>
                 <TableCell>
                   <div className="whitespace-nowrap text-[11px] text-edge-200">{fmtDateTime(r.ts)}</div>
@@ -220,10 +256,11 @@ export default function Requests({ range, rangeAnchor }: TabProps) {
                   <div className="mt-1 text-xs text-muted-foreground">{outcomeLabel(r)}</div>
                 </TableCell>
                 <TableCell className="whitespace-nowrap tabular-nums"><span className="text-chart-2">{fmtMs(r.lat_ms)}</span><span className="text-edge-500"> / </span>{fmtMs(r.ttft_ms)}</TableCell>
-                <TableCell className={`whitespace-nowrap tabular-nums ${r.usage_known ? 'text-edge-200' : 'text-chart-4'}`}>{r.usage_known ? `${fmtTokens(r.tok_in)} / ${fmtTokens(r.tok_out)}` : 'Unknown'}</TableCell>
+                <TableCell className={`whitespace-nowrap tabular-nums ${usageKnown ? 'text-edge-200' : 'text-chart-4'}`}>{usageText}</TableCell>
                 <TableCell className="text-right tabular-nums text-chart-4">{r.cost_known ? fmtMoney(r.cost) : 'Unknown'}</TableCell>
               </TableRow>
-            ))}
+              );
+            })}
           </TableBody>
         </Table>
         {!busy && !error && !data?.requests?.length && (

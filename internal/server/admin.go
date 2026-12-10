@@ -332,6 +332,8 @@ type adminModelView struct {
 	PricingCache  float64        `json:"pricing_cache"`
 	PricingImage  *float64       `json:"pricing_image"`
 	ImagePrices   *ImagePricing  `json:"image_prices,omitempty"`
+	PricingPerMillionChars *float64 `json:"pricing_per_million_chars,omitempty"`
+	PricingPerSecond       *float64 `json:"pricing_per_audio_second,omitempty"`
 	PricingKnown  bool           `json:"pricing_known"`
 	PricingFields []string       `json:"pricing_fields,omitempty"`
 	HasMeta       bool           `json:"has_meta"`
@@ -362,6 +364,10 @@ type modelUpsertReq struct {
 	PricingCache    *float64       `json:"pricing_cache"`
 	PricingImage    *float64       `json:"pricing_image"`
 	ImagePrices     *ImagePricing  `json:"image_prices,omitempty"`
+	PricingPerMillionChars *float64 `json:"pricing_per_million_chars,omitempty"`
+	PricingPerSecond       *float64 `json:"pricing_per_audio_second,omitempty"`
+	ClearCharPrice  bool           `json:"clear_char_price,omitempty"`
+	ClearSecondPrice bool          `json:"clear_second_price,omitempty"`
 	Disabled        bool           `json:"disabled"`
 	Routes          []RouteTarget  `json:"routes"`
 	Routing         *RoutePolicy   `json:"routing,omitempty"`
@@ -416,6 +422,8 @@ func (s *Server) modelView(id string, cfg *Config) adminModelView {
 		v.PricingCache = meta.PricingCache
 		v.PricingImage = meta.PricingImage
 		v.ImagePrices = meta.ImagePrices
+		v.PricingPerMillionChars = meta.PricingPerMillionChars
+		v.PricingPerSecond = meta.PricingPerSecond
 		v.PricingKnown = meta.PricingKnown == nil || *meta.PricingKnown
 		v.PricingFields = meta.PricingFields
 		v.Routing = meta.Routing

@@ -157,7 +157,9 @@ func foldRequestsWhere(
 		if okI == 0 {
 			errN = 1
 		}
-		if usageKI == 0 {
+		// Audio endpoints bill characters or audio seconds, never tokens; their
+		// records carry no usage_known flag but are not "unknown usage".
+		if usageKI == 0 && endpoint != "audio/speech" && endpoint != "audio/transcriptions" {
 			unkUsage = 1
 		}
 		if costKI == 0 {

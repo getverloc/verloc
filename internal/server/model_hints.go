@@ -80,8 +80,29 @@ func operationsForKind(kind string) []string {
 		return []string{"images"}
 	case "embeddings":
 		return []string{"embeddings"}
+	case "speech":
+		return []string{"speech"}
+	case "transcription":
+		return []string{"transcription"}
 	}
 	return nil
+}
+
+// voiceKind maps explicit provider task/modality evidence to a voice
+// operation. Only unambiguous text-to-speech and speech-to-text names match;
+// music, dubbing, voice-changer and isolation stay unsupported because they
+// are not one of the two operations the gateway implements.
+func voiceKind(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case s == "":
+		return ""
+	case strings.Contains(s, "speech-to-text") || strings.Contains(s, "speech to text") || strings.Contains(s, "transcri") || s == "asr" || strings.Contains(s, "stt") || strings.Contains(s, "speech-recognition") || strings.Contains(s, "speech recognition"):
+		return "transcription"
+	case strings.Contains(s, "text-to-speech") || strings.Contains(s, "text to speech") || strings.Contains(s, "tts") || s == "speech":
+		return "speech"
+	}
+	return ""
 }
 
 func isBlockedAudioOrVideoKind(raw string) bool {
@@ -131,6 +152,9 @@ func hintKind(m map[string]json.RawMessage) string {
 		raw := strField(m, key)
 		if raw == "model" || raw == "models" {
 			continue
+		}
+		if kind := voiceKind(raw); kind != "" {
+			return kind
 		}
 		if kind := modelKind(raw); kind != "" {
 			return kind

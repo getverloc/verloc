@@ -39,9 +39,16 @@ func (k *KeyState) maskedKey() string {
 }
 
 func (k *KeyState) addCost(c float64) {
+	if math.IsNaN(c) || math.IsInf(c, 0) || c <= 0 {
+		return
+	}
 	for {
 		old := k.costBits.Load()
-		if k.costBits.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+c)) {
+		next := math.Float64frombits(old) + c
+		if math.IsNaN(next) || math.IsInf(next, 0) {
+			return
+		}
+		if k.costBits.CompareAndSwap(old, math.Float64bits(next)) {
 			return
 		}
 	}

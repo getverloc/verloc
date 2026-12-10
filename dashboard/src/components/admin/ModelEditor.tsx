@@ -12,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Separator } from '../ui/separator';
 import { Textarea } from '../ui/textarea';
 import { Check, Search } from 'lucide-react';
-import { fillModelDraftGaps, fillMetaGaps, findCatalogMatch, metaFromHint, metaFromMatch, revealForm, type EditorActions } from './shared';
+import { fillModelDraftGaps, fillMetaGaps, findCatalogMatch, formatModelKindLabel, isSupportedModelKind, metaFromHint, metaFromMatch, revealForm, type EditorActions } from './shared';
 import { ModelCapabilities } from './ModelCapabilities';
 import type { ModelEditorState } from './useModelEditor';
 
@@ -46,8 +46,10 @@ export function ModelEditor({ editModel, setEditModel, originalModelID, saveMode
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline" className="border-chart-2/40 font-normal text-chart-2">
                     {(editModel.operations || []).length === 1
-                      ? editModel.operations![0] === 'images' ? 'image' : editModel.operations![0] === 'embeddings' ? 'embedding' : 'chat'
-                      : 'kind unknown / unrestricted'}
+                      ? formatModelKindLabel(editModel.operations![0])
+                      : editModel.kind
+                        ? formatModelKindLabel(editModel.kind)
+                        : 'kind unknown / unrestricted'}
                   </Badge>
                   {(editModel.operations || []).length > 0 && <span className="text-[10px] text-muted-foreground">endpoints / {editModel.operations!.join(', ')}</span>}
                 </div>
@@ -99,7 +101,7 @@ export function ModelEditor({ editModel, setEditModel, originalModelID, saveMode
                         const hint = result.hints[upstream];
                         if (!hint && !local.src) { setErr(`No metadata found for ${upstream}`); return; }
                         const meta = hint ? fillMetaGaps(upstream, local, metaFromHint(upstream, hint)) : local;
-                        if (meta.kind && !['chat', 'images', 'embeddings', 'systemone'].includes(meta.kind)) {
+                        if (meta.kind && !isSupportedModelKind(meta.kind)) {
                           setErr(`Unsupported model kind: ${meta.kind}. Metadata was not applied.`); return;
                         }
                         setEditModel((current) => !current || current.upstream?.trim() !== upstream || current.backend !== editModel.backend ? current : fillModelDraftGaps(current, meta));
@@ -299,13 +301,23 @@ export function ModelEditor({ editModel, setEditModel, originalModelID, saveMode
                     <Input id="em-price-image" value={editModel.pricing_image ?? ''} onChange={(e) => setEditModel({ ...editModel, pricing_image: e.target.value })} inputMode="decimal" className="font-mono" />
                     <FieldDescription>Flat rate per returned image. Blank removes this rate; zero is explicitly free.</FieldDescription>
                   </Field>
+                  <Field>
+                    <FieldLabel htmlFor="em-price-chars">Speech $/1M chars</FieldLabel>
+                    <Input id="em-price-chars" value={editModel.pricing_per_million_chars ?? ''} onChange={(e) => setEditModel({ ...editModel, pricing_per_million_chars: e.target.value })} inputMode="decimal" className="font-mono" />
+                    <FieldDescription>Text-to-speech rate. Blank removes it; zero is explicitly free.</FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="em-price-second">Transcription $/sec</FieldLabel>
+                    <Input id="em-price-second" value={editModel.pricing_per_audio_second ?? ''} onChange={(e) => setEditModel({ ...editModel, pricing_per_audio_second: e.target.value })} inputMode="decimal" className="font-mono" />
+                    <FieldDescription>Speech-to-text rate per audio second. Blank removes it; zero is explicitly free.</FieldDescription>
+                  </Field>
                 </div>
                 <div className="space-y-2 border-b border-edge-700 pb-3">
                   <p className="text-[10px] uppercase tracking-[0.14em] text-chart-5">05 / Endpoints</p>
-                  <p className="text-[11px] leading-relaxed text-muted-foreground">No selection allows every endpoint. Restrict when a provider exposes only some operations.</p>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">No selection allows standard endpoints (chat, embeddings, images). Voice endpoints (speech, transcription) require explicit selection.</p>
                 </div>
                 <div className="flex flex-wrap gap-5">
-                  {(['chat', 'embeddings', 'images'] as const).map((op) => (
+                  {(['chat', 'embeddings', 'images', 'speech', 'transcription'] as const).map((op) => (
                     <label key={op} className="flex items-center gap-2 text-xs text-edge-100">
                       <Checkbox
                         checked={(editModel.operations || []).includes(op)}

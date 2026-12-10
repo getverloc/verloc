@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { discoverUpstreamModels, lookupModelHints, onboard, testUpstreamModel, type AdminModel, type AdminProvider, type DiscoveredModel, type ModelHint, type ProbeConn, type TestResult } from '../../api';
+import { discoverUpstreamModels, fmtBytes, lookupModelHints, onboard, testUpstreamModel, type AdminModel, type AdminProvider, type DiscoveredModel, type ModelHint, type ProbeConn, type TestResult } from '../../api';
 import { toast } from 'sonner';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -13,7 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { Textarea } from '../ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { ArrowRight, Check, FlaskConical, Search, Sparkles } from 'lucide-react';
-import { emptyMeta, fillMetaGaps, findCatalogMatch, firstProbeKey, metaFromHint, metaFromMatch, parseKeyLine, PROVIDER_PRESETS, suggestVerlocId, uniquePrefix, type PendingConfirm, type ProviderPreset, type WizMeta } from './shared';
+import { API_FORMAT_LABELS, emptyMeta, fillMetaGaps, findCatalogMatch, firstProbeKey, formatModelKindLabel, isSupportedModelKind, metaFromHint, metaFromMatch, parseAPIFormat, parseKeyLine, PROVIDER_PRESETS, suggestVerlocId, uniquePrefix, type PendingConfirm, type ProviderAPIFormat, type ProviderPreset, type WizMeta } from './shared';
 import { ModelCapabilities } from './ModelCapabilities';
 
 type OnboardingWizardProps = {
@@ -31,7 +31,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
   const [wUseExisting, setWUseExisting] = useState('');
   const [wName, setWName] = useState('');
   const [wBase, setWBase] = useState('');
-  const [wAPIFormat, setWAPIFormat] = useState<'openai' | 'systemone'>('openai');
+  const [wAPIFormat, setWAPIFormat] = useState<ProviderAPIFormat>('openai');
   const [wKeysText, setWKeysText] = useState('');
   const [wNoAuth, setWNoAuth] = useState(false);
   const [wAllowPrivate, setWAllowPrivate] = useState(false);
@@ -50,6 +50,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
   const [wSel, setWSel] = useState<Record<string, boolean>>({});
   const [wIds, setWIds] = useState<Record<string, string>>({});
   const [wMeta, setWMeta] = useState<Record<string, WizMeta>>({});
+  const [wTestVoice, setWTestVoice] = useState<Record<string, string>>({});
   const [wTests, setWTests] = useState<Record<string, TestResult>>({});
   const [wTesting, setWTesting] = useState<Record<string, boolean>>({});
   const [wLookupBusy, setWLookupBusy] = useState<Record<string, boolean>>({});
@@ -82,6 +83,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
     setWSel({});
     setWIds({});
     setWMeta({});
+    setWTestVoice({});
     setWTests({});
     setWTesting({});
     setWLookupBusy({});
@@ -102,6 +104,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
     setWSel({});
     setWIds({});
     setWMeta({});
+    setWTestVoice({});
     setWTests({});
     setWFetchErr(null);
   };
@@ -186,7 +189,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
       setWDiscovered(discovered);
       const nextSel: Record<string, boolean> = {};
       discovered.forEach((m) => {
-        const autoSelect = !m.hint?.type || ['chat', 'images', 'embeddings', 'systemone'].includes(m.hint.type);
+        const autoSelect = !m.hint?.type || isSupportedModelKind(m.hint.type);
         nextSel[m.id] = wSel[m.id] ?? autoSelect;
         wizEnsureRow(m.id, name || 'xx', m.hint);
       });
@@ -214,18 +217,26 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
 
   const wizTestRow = (upstream: string) => {
     const meta = wMeta[upstream] || emptyMeta(upstream);
-    if (!['chat', 'images', 'embeddings', 'systemone'].includes(meta.kind)) {
+    if (!isSupportedModelKind(meta.kind)) {
       setWTests((p) => ({
         ...p,
         [upstream]: { ok: false, status: 0, latency_ms: 0, error: meta.kind ? `Detected kind “${meta.kind}” is not served by verloc` : 'Choose a model kind before testing' },
       }));
       return;
     }
-    const operation = meta.kind === 'images' || meta.kind === 'embeddings' ? meta.kind : 'chat';
+    const operation = meta.kind === 'images' || meta.kind === 'embeddings' || meta.kind === 'speech' || meta.kind === 'transcription' ? meta.kind : 'chat';
+    const voice = operation === 'speech' ? (wTestVoice[upstream] || '').trim() : '';
     const run = () => {
       const conn = wizProbeConn();
       setWTesting((p) => ({ ...p, [upstream]: true }));
-      testUpstreamModel({ ...conn, upstream, operation, confirm_image_spend: operation === 'images' })
+      testUpstreamModel({
+        ...conn,
+        upstream,
+        operation,
+        confirm_image_spend: operation === 'images',
+        confirm_audio_spend: operation === 'speech' || operation === 'transcription',
+        ...(voice ? { voice } : {}),
+      })
         .then((res) => setWTests((p) => ({ ...p, [upstream]: res })))
         .catch((e) => setWTests((p) => ({
           ...p, [upstream]: { ok: false, status: 0, latency_ms: 0, error: (e as Error).message },
@@ -237,6 +248,15 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
         title: `Generate one test image with ${upstream}?`,
         body: 'This sends a real image request to the provider and may consume credits. One image is generated, validated, and discarded — never stored or returned.',
         confirmLabel: 'Generate test image',
+        run,
+      });
+      return;
+    }
+    if (operation === 'speech' || operation === 'transcription') {
+      setConfirm({
+        title: operation === 'speech' ? `Generate test speech with ${upstream}?` : `Run test transcription with ${upstream}?`,
+        body: 'This sends a real audio request to the provider and may consume credits. The test audio is validated and discarded — never stored or returned.',
+        confirmLabel: operation === 'speech' ? 'Generate test audio' : 'Run test transcription',
         run,
       });
       return;
@@ -276,7 +296,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
       return kind === 'chat' || kind === 'embeddings' || kind === 'systemone';
     });
     if (candidates.length === 0) {
-      toast.info('No chat or embedding models selected to batch-test (image models require individual spend confirmation).');
+      toast.info('No chat or embedding models selected to batch-test (image and voice models require individual spend confirmation).');
       return;
     }
     setWBatchTestBusy(true);
@@ -339,6 +359,8 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
             max_tokens: Number(meta.mx) || 0, ...(meta.pi.trim() ? { pricing_input: Number(meta.pi) } : {}),
             ...(meta.po.trim() ? { pricing_output: Number(meta.po) } : {}), ...(meta.pc.trim() ? { pricing_cache: Number(meta.pc) } : {}),
             ...(meta.piImage.trim() ? { pricing_image: Number(meta.piImage) } : {}),
+            ...(meta.piChars.trim() ? { pricing_per_million_chars: Number(meta.piChars) } : {}),
+            ...(meta.piSecond.trim() ? { pricing_per_audio_second: Number(meta.piSecond) } : {}),
             ...(meta.imagePrices ? { image_prices: meta.imagePrices } : {}),
             ...(meta.ops.length ? { operations: meta.ops } : {}),
             kind: meta.kind,
@@ -350,7 +372,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
       setWName(''); setWBase(''); setWUseExisting(''); setWDiscovered([]);
       setWAPIFormat('openai');
       setWAllowPrivate(false);
-      setWSel({}); setWIds({}); setWMeta({}); setWTests({});
+      setWSel({}); setWIds({}); setWMeta({}); setWTestVoice({}); setWTests({});
       toast.success(`${rows.length} model${rows.length > 1 ? 's' : ''} saved · live apply`);
       setWizOpen(false);
       setWizStep(1);
@@ -380,10 +402,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
       setWizStep(2);
       return;
     }
-    const unsupported = rows.filter((u) => {
-      const kind = wMeta[u]?.kind;
-      return !kind || !['chat', 'images', 'embeddings', 'systemone'].includes(kind);
-    });
+    const unsupported = rows.filter((u) => !isSupportedModelKind(wMeta[u]?.kind));
     if (unsupported.length > 0) {
       setWFetchErr(`Choose a supported model kind, or remove these rows before saving: ${unsupported.join(', ')}`);
       setWizStep(3);
@@ -396,7 +415,14 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
         return;
       }
       const mt = wMeta[u] || emptyMeta(u);
-      for (const [label, raw] of [['In $/1M', mt.pi], ['Out $/1M', mt.po], ['Cache $/1M', mt.pc], ['Image $/img', mt.piImage]] as const) {
+      for (const [label, raw] of [
+        ['In $/1M', mt.pi],
+        ['Out $/1M', mt.po],
+        ['Cache $/1M', mt.pc],
+        ['Image $/img', mt.piImage],
+        ['Speech $/1M chars', mt.piChars],
+        ['Transcription $/sec', mt.piSecond],
+      ] as const) {
         if (raw.trim() && (!Number.isFinite(Number(raw)) || Number(raw) < 0)) {
           setWFetchErr(`${id}: ${label} must be a finite, non-negative USD number`);
           setWizStep(3);
@@ -488,6 +514,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                     setWSel({});
                     setWIds({});
                     setWMeta({});
+                    setWTestVoice({});
                     setWTests({});
                     setWFetchErr(null);
                   }}
@@ -502,7 +529,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                 </Select>
                 {wUseExisting
                   ? <FieldDescription>Using saved provider keys server-side — no need to paste keys again. Fetch lists its live upstream models.</FieldDescription>
-                  : <FieldDescription>Connect an OpenAI-compatible or System One endpoint, then fetch its live model list.</FieldDescription>}
+                  : <FieldDescription>Connect an OpenAI-compatible, System One, Fish Audio, or ElevenLabs endpoint, then fetch its live model list.</FieldDescription>}
               </Field>
 
               {!wUseExisting && (
@@ -543,23 +570,25 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                     <Field>
                       <FieldLabel htmlFor="wiz-base">Base URL</FieldLabel>
                       <Input id="wiz-base" value={wBase} onChange={(e) => setWBase(e.target.value)} placeholder="https://api.example.com/v1" className="font-mono" />
-                      <FieldDescription>Usually ends in /v1.</FieldDescription>
+                      <FieldDescription>Usually ends in /v1 (Fish Audio and ElevenLabs use the API root without /v1).</FieldDescription>
                     </Field>
                   </div>
                   <Field>
                     <FieldLabel htmlFor="wiz-api-format">API format</FieldLabel>
-                    <Select value={wAPIFormat} onValueChange={(value) => setWAPIFormat(value === 'systemone' ? 'systemone' : 'openai')}>
+                    <Select value={wAPIFormat} onValueChange={(value) => setWAPIFormat(parseAPIFormat(value))}>
                       <SelectTrigger id="wiz-api-format" aria-label="New provider API format">
-                        <SelectValue>{wAPIFormat === 'systemone' ? 'System One (typed questions)' : 'OpenAI-compatible'}</SelectValue>
+                        <SelectValue>{API_FORMAT_LABELS[wAPIFormat]}</SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="openai">OpenAI-compatible</SelectItem>
-                        <SelectItem value="systemone">System One (typed questions)</SelectItem>
+                        <SelectItem value="openai">{API_FORMAT_LABELS.openai}</SelectItem>
+                        <SelectItem value="systemone">{API_FORMAT_LABELS.systemone}</SelectItem>
+                        <SelectItem value="fish">{API_FORMAT_LABELS.fish}</SelectItem>
+                        <SelectItem value="elevenlabs">{API_FORMAT_LABELS.elevenlabs}</SelectItem>
                       </SelectContent>
                     </Select>
-                    <FieldDescription>Jev uses System One. Cloudflare stays OpenAI-compatible; Clef is routed natively per model.</FieldDescription>
+                    <FieldDescription>OpenAI-compatible is standard. Jev uses System One; Fish Audio and ElevenLabs use native voice adapters.</FieldDescription>
                   </Field>
-                  <p className="border-l-2 border-chart-4 bg-chart-4/5 px-3 py-2 text-[11px] leading-relaxed text-chart-4">Use an http(s):// base URL, usually ending in /v1. Review your endpoint before saving.</p>
+                  <p className="border-l-2 border-chart-4 bg-chart-4/5 px-3 py-2 text-[11px] leading-relaxed text-chart-4">Use an http(s):// base URL, usually ending in /v1 (or API root for Fish Audio / ElevenLabs). Review your endpoint before saving.</p>
 
                   <div className="flex items-center gap-3 border-b border-edge-700 pb-2 text-[10px] uppercase tracking-[0.14em]">
                     <span className="text-chart-2">02 / Credentials</span><span className="text-muted-foreground">Staged until final save</span>
@@ -718,7 +747,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                             {m.owned_by && <div className="text-[10px] text-muted-foreground">{m.owned_by}</div>}
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
                               <Badge variant="outline" className="border-chart-2/40 font-normal normal-case text-chart-2">
-                                {m.hint?.type === 'images' ? 'image' : m.hint?.type === 'embeddings' ? 'embedding' : m.hint?.type === 'chat' ? 'chat' : m.hint?.type ? `unsupported / ${m.hint.type}` : 'kind unknown'}
+                                {formatModelKindLabel(m.hint?.type, 'short')}
                               </Badge>
                               {m.hint?.pricing_image !== undefined && <span className="text-[10px] text-chart-4">${m.hint.pricing_image}/img</span>}
                               {m.hint?.pricing_input !== undefined && <span className="text-[10px] text-muted-foreground">${m.hint.pricing_input}/1M in</span>}
@@ -833,6 +862,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                 };
                 const t = wTests[u];
                 const testing = !!wTesting[u];
+                const isVoiceKind = meta.kind === 'speech' || meta.kind === 'transcription';
                 return (
                   <div key={u} className="space-y-4 border border-edge-700 bg-edge-950 p-4">
                     <div className="flex flex-wrap items-start justify-between gap-3 border-b border-edge-700 pb-3">
@@ -841,7 +871,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                         <div className="mt-1 flex items-start gap-2 text-[11px] text-muted-foreground"><ArrowRight className="mt-0.5 size-3 shrink-0" /><span className="break-all">{wizProviderName}:{u}</span></div>
                         <div className="mt-2 flex flex-wrap items-center gap-2">
                           <Badge variant="outline" className="border-chart-2/40 font-normal text-chart-2">
-                            {meta.kind === 'images' ? 'image generation' : meta.kind === 'embeddings' ? 'embeddings' : meta.kind === 'chat' ? 'chat' : meta.kind === 'systemone' ? 'System One' : meta.kind ? `unsupported / ${meta.kind}` : 'kind not detected'}
+                            {formatModelKindLabel(meta.kind, 'detail')}
                           </Badge>
                           {meta.ops.length > 0 && <span className="text-[10px] text-muted-foreground">endpoints / {meta.ops.join(', ')}</span>}
                           {meta.src !== '' && <span className="text-[10px] text-chart-3">source / {meta.src}</span>}
@@ -849,7 +879,13 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                       </div>
                        <div className="flex flex-wrap items-center gap-2">
                          {t && (t.ok
-                           ? <Badge variant="outline" className="border-primary/40 text-primary"><Check className="size-3" />{t.kind === 'images' ? `${t.images_known ? t.images : '?'} image` : t.kind === 'embeddings' ? `${t.dimensions || '?'} dims` : 'reply'} · {t.latency_ms}ms</Badge>
+                           ? <Badge variant="outline" className="border-primary/40 text-primary"><Check className="size-3" />{
+                             t.kind === 'images' ? `${t.images_known ? t.images : '?'} image`
+                               : t.kind === 'embeddings' ? `${t.dimensions || '?'} dims`
+                                 : t.kind === 'speech' ? `${t.audio_bytes != null ? fmtBytes(t.audio_bytes) : 'audio'}`
+                                   : t.kind === 'transcription' ? `${t.audio_seconds != null ? `${t.audio_seconds.toFixed(1)}s` : 'audio'}`
+                                     : 'reply'
+                           } · {t.latency_ms}ms</Badge>
                            : <Badge variant="outline" className="border-destructive/40 text-destructive">fail · {t.status || 'err'}</Badge>)}
                          <Button
                            variant="outline"
@@ -865,22 +901,34 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                          <Button variant="ghost" size="xs" onClick={() => { setWFetchErr(null); setWSel((p) => ({ ...p, [u]: false })); }}>remove</Button>
                        </div>
                     </div>
-                    {meta.kind && !['chat', 'images', 'embeddings', 'systemone'].includes(meta.kind) && (
+                    {meta.kind && !isSupportedModelKind(meta.kind) && (
                       <div className="border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs break-words text-destructive">
                         Detected kind “{meta.kind}” is not served by verloc. Remove this row before saving.
                       </div>
                     )}
-                    {(!meta.kind || ['chat', 'images', 'embeddings'].includes(meta.kind)) && <Field>
+                    {(!meta.kind || ['chat', 'images', 'embeddings', 'speech', 'transcription'].includes(meta.kind)) && <Field>
                       <FieldLabel htmlFor={`wiz-${u}-kind`}>Model kind / test endpoint</FieldLabel>
                       <Select value={meta.kind} onValueChange={(value) => {
                         if (value) { setMeta({ kind: value, ops: [value] }); setWTests((p) => { const next = { ...p }; delete next[u]; return next; }); }
                       }}>
-                        <SelectTrigger id={`wiz-${u}-kind`}><SelectValue placeholder="Choose kind before saving or testing">{meta.kind === 'images' ? 'Image generation / editing' : meta.kind === 'embeddings' ? 'Embeddings' : meta.kind === 'chat' ? 'Chat' : undefined}</SelectValue></SelectTrigger>
+                        <SelectTrigger id={`wiz-${u}-kind`}><SelectValue placeholder="Choose kind before saving or testing">{meta.kind === 'images' ? 'Image generation / editing' : meta.kind === 'embeddings' ? 'Embeddings' : meta.kind === 'speech' ? 'Speech (text to speech)' : meta.kind === 'transcription' ? 'Transcription (speech to text)' : meta.kind === 'chat' ? 'Chat' : undefined}</SelectValue></SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="chat">Chat</SelectItem><SelectItem value="embeddings">Embeddings</SelectItem><SelectItem value="images">Image generation / editing</SelectItem>
+                          <SelectItem value="chat">Chat</SelectItem><SelectItem value="embeddings">Embeddings</SelectItem><SelectItem value="images">Image generation / editing</SelectItem><SelectItem value="speech">Speech (text to speech)</SelectItem><SelectItem value="transcription">Transcription (speech to text)</SelectItem>
                         </SelectContent>
                       </Select>
                     </Field>}
+                    {meta.kind === 'speech' && (
+                      <Field>
+                        <FieldLabel htmlFor={`wiz-${u}-voice`}>Test voice ID (for upstream test)</FieldLabel>
+                        <Input
+                          id={`wiz-${u}-voice`}
+                          value={wTestVoice[u] || ''}
+                          onChange={(e) => setWTestVoice((p) => ({ ...p, [u]: e.target.value }))}
+                          placeholder="Optional for Fish Audio; required for ElevenLabs (e.g. JBFqnCBsd6RMkjVDRZzb)"
+                          className="font-mono"
+                        />
+                      </Field>
+                    )}
                     {meta.modalities && <p className="break-words text-[11px] text-muted-foreground">Modalities / input: {meta.modalities.input?.join(', ') || 'unknown'} · output: {meta.modalities.output?.join(', ') || 'unknown'}</p>}
                     {meta.imagePrices?.unsupported_conditions && <p className="text-xs text-chart-4">Unsupported or conflicting catalog price conditions. Image cost remains unknown until reviewed in the model editor.</p>}
                     {t && !t.ok && (
@@ -904,30 +952,46 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                       <Input id={`wiz-${u}-tags`} value={meta.tags.join(', ')} onChange={(e) => setMeta({ tags: e.target.value.split(',').map((tag) => tag.trim()).filter(Boolean) })} />
                     </Field>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
-                      <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-pi`}>In $/1M</FieldLabel>
-                        <Input id={`wiz-${u}-pi`} value={meta.pi} onChange={(e) => setMeta({ pi: e.target.value })} inputMode="decimal" className="font-mono" />
-                      </Field>
-                      {meta.kind !== 'embeddings' && <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-po`}>Out $/1M</FieldLabel>
-                        <Input id={`wiz-${u}-po`} value={meta.po} onChange={(e) => setMeta({ po: e.target.value })} inputMode="decimal" className="font-mono" />
-                      </Field>}
-                      <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-pc`}>Cache $/1M</FieldLabel>
-                        <Input id={`wiz-${u}-pc`} value={meta.pc} onChange={(e) => setMeta({ pc: e.target.value })} inputMode="decimal" className="font-mono" />
-                      </Field>
-                      {(meta.kind === 'images' || !meta.kind) && <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-pimg`}>Image $/img</FieldLabel>
-                        <Input id={`wiz-${u}-pimg`} value={meta.piImage} onChange={(e) => setMeta({ piImage: e.target.value })} inputMode="decimal" className="font-mono" />
-                      </Field>}
-                      <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-ctx`}>{meta.kind === 'embeddings' ? 'Max input tokens' : 'Context tokens'}</FieldLabel>
-                        <Input id={`wiz-${u}-ctx`} value={meta.ctx} onChange={(e) => setMeta({ ctx: e.target.value })} inputMode="numeric" className="font-mono" />
-                      </Field>
-                      {meta.kind !== 'embeddings' && <Field>
-                        <FieldLabel htmlFor={`wiz-${u}-mx`}>Max out</FieldLabel>
-                        <Input id={`wiz-${u}-mx`} value={meta.mx} onChange={(e) => setMeta({ mx: e.target.value })} inputMode="numeric" className="font-mono" />
-                      </Field>}
+                      {!isVoiceKind && (
+                        <>
+                          <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-pi`}>In $/1M</FieldLabel>
+                            <Input id={`wiz-${u}-pi`} value={meta.pi} onChange={(e) => setMeta({ pi: e.target.value })} inputMode="decimal" className="font-mono" />
+                          </Field>
+                          {meta.kind !== 'embeddings' && <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-po`}>Out $/1M</FieldLabel>
+                            <Input id={`wiz-${u}-po`} value={meta.po} onChange={(e) => setMeta({ po: e.target.value })} inputMode="decimal" className="font-mono" />
+                          </Field>}
+                          <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-pc`}>Cache $/1M</FieldLabel>
+                            <Input id={`wiz-${u}-pc`} value={meta.pc} onChange={(e) => setMeta({ pc: e.target.value })} inputMode="decimal" className="font-mono" />
+                          </Field>
+                          {(meta.kind === 'images' || !meta.kind) && <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-pimg`}>Image $/img</FieldLabel>
+                            <Input id={`wiz-${u}-pimg`} value={meta.piImage} onChange={(e) => setMeta({ piImage: e.target.value })} inputMode="decimal" className="font-mono" />
+                          </Field>}
+                          <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-ctx`}>{meta.kind === 'embeddings' ? 'Max input tokens' : 'Context tokens'}</FieldLabel>
+                            <Input id={`wiz-${u}-ctx`} value={meta.ctx} onChange={(e) => setMeta({ ctx: e.target.value })} inputMode="numeric" className="font-mono" />
+                          </Field>
+                          {meta.kind !== 'embeddings' && <Field>
+                            <FieldLabel htmlFor={`wiz-${u}-mx`}>Max out</FieldLabel>
+                            <Input id={`wiz-${u}-mx`} value={meta.mx} onChange={(e) => setMeta({ mx: e.target.value })} inputMode="numeric" className="font-mono" />
+                          </Field>}
+                        </>
+                      )}
+                      {(meta.kind === 'speech' || !meta.kind || meta.piChars !== '') && (
+                        <Field>
+                          <FieldLabel htmlFor={`wiz-${u}-pchars`}>Speech $/1M chars</FieldLabel>
+                          <Input id={`wiz-${u}-pchars`} value={meta.piChars} onChange={(e) => setMeta({ piChars: e.target.value })} inputMode="decimal" className="font-mono" />
+                        </Field>
+                      )}
+                      {(meta.kind === 'transcription' || !meta.kind || meta.piSecond !== '') && (
+                        <Field>
+                          <FieldLabel htmlFor={`wiz-${u}-psec`}>Transcription $/sec</FieldLabel>
+                          <Input id={`wiz-${u}-psec`} value={meta.piSecond} onChange={(e) => setMeta({ piSecond: e.target.value })} inputMode="decimal" className="font-mono" />
+                        </Field>
+                      )}
                     </div>
                     {meta.imagePrices?.variants?.length ? (
                       <p className="text-[10px] leading-relaxed text-muted-foreground">
@@ -979,7 +1043,16 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
               {wizSelectedUpstreams.filter((u) => models.some((m) => m.id === (wIds[u] || '').trim() && (wIds[u] || '').trim() !== '')).length > 0 && (
                 <p className="border-l-2 border-chart-4 bg-chart-4/5 px-3 py-2 text-xs text-chart-4">Existing model IDs will be explicitly confirmed before transactional overwrite.</p>
               )}
-              {wizSelectedUpstreams.filter((u) => { const mt = wMeta[u]; return !mt || ((Number(mt.pi) || 0) === 0 && (Number(mt.po) || 0) === 0 && (Number(mt.piImage) || 0) === 0); }).length > 0 && (
+              {wizSelectedUpstreams.filter((u) => {
+                const mt = wMeta[u];
+                return !mt || (
+                  (Number(mt.pi) || 0) === 0 &&
+                  (Number(mt.po) || 0) === 0 &&
+                  (Number(mt.piImage) || 0) === 0 &&
+                  (Number(mt.piChars) || 0) === 0 &&
+                  (Number(mt.piSecond) || 0) === 0
+                );
+              }).length > 0 && (
                 <p className="text-xs text-muted-foreground">Some prices are zero or unset. Review against provider pricing; unknown cost is not free usage.</p>
               )}
               <DialogFooter className="border-t border-edge-700 pt-4">

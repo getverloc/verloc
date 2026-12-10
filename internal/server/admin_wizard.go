@@ -167,15 +167,10 @@ func (s *Server) resolveProbeConn(ctx context.Context, req probeReq) (probeConn,
 	if err := guardProbeHost(ctx, guardURL, allowPrivate); err != nil {
 		return c, err
 	}
-	if c.apiFormat != "" && c.apiFormat != "openai" && c.apiFormat != "systemone" {
-		return c, fmt.Errorf("api_format must be openai or systemone")
+	if c.apiFormat != "" && c.apiFormat != "openai" && c.apiFormat != "systemone" && c.apiFormat != "fish" && c.apiFormat != "elevenlabs" {
+		return c, fmt.Errorf("api_format must be openai, systemone, fish, or elevenlabs")
 	}
-	if c.authHeader == "" {
-		c.authHeader = "Authorization"
-	}
-	if c.authFormat == "" {
-		c.authFormat = "Bearer %s"
-	}
+	c.authHeader, c.authFormat = defaultProviderAuth(c.apiFormat, c.authHeader, c.authFormat)
 	if c.key == "" && !c.noAuth {
 		return c, fmt.Errorf("api key required (or no_auth for keyless providers)")
 	}
@@ -231,6 +226,8 @@ func (s *Server) handleAdminDiscover(w http.ResponseWriter, r *http.Request) {
 		path := "/models"
 		if cloudflare {
 			path = fmt.Sprintf("/models/search?per_page=100&page=%d", page)
+		} else if voiceFormat(conn.apiFormat) && !strings.HasSuffix(conn.baseURL, "/v1") {
+			path = "/v1/models"
 		}
 		modelsURL := conn.url(path)
 		if cloudflare {
@@ -355,6 +352,7 @@ func parseModelsList(body []byte) []discoveredModel {
 	for _, raw := range rows {
 		var model struct {
 			ID      string `json:"id"`
+			ModelID string `json:"model_id"`
 			Name    string `json:"name"`
 			OwnedBy string `json:"owned_by"`
 			Owner   string `json:"owner"`
@@ -363,6 +361,9 @@ func parseModelsList(body []byte) []discoveredModel {
 			continue
 		}
 		id := model.ID
+		if id == "" {
+			id = model.ModelID
+		}
 		if id == "" || cloudflare {
 			id = model.Name
 		}
@@ -416,6 +417,8 @@ type testReq struct {
 	MaxTokens         int    `json:"max_tokens"`
 	Operation         string `json:"operation"`
 	ConfirmImageSpend bool   `json:"confirm_image_spend"`
+	ConfirmAudioSpend bool   `json:"confirm_audio_spend"`
+	Voice             string `json:"voice"`
 }
 
 func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
@@ -433,15 +436,19 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	}
 	operation := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch operation {
-	case "chat", "embeddings", "images":
+	case "chat", "embeddings", "images", "speech", "transcription":
 	default:
-		writeErr(w, http.StatusBadRequest, "select a supported test operation: chat, embeddings, or images")
+		writeErr(w, http.StatusBadRequest, "select a supported test operation: chat, embeddings, images, speech, or transcription")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if operation == "images" && !req.ConfirmImageSpend {
 		writeErr(w, http.StatusBadRequest, "image test generates one image and may consume provider credits; confirm image spend")
+		return
+	}
+	if (operation == "speech" || operation == "transcription") && !req.ConfirmAudioSpend {
+		writeErr(w, http.StatusBadRequest, "audio test synthesizes or transcribes audio and consumes provider credits; confirm audio spend")
 		return
 	}
 	conn, err := s.resolveProbeConn(ctx, req.probeReq)
@@ -470,9 +477,35 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 		endpoint = "/embeddings"
 	case "images":
 		endpoint = "/images/generations"
+	case "speech":
+		endpoint = "/audio/speech"
+	case "transcription":
+		endpoint = "/audio/transcriptions"
 	default:
 		if conn.apiFormat == "systemone" || isCloudflareClef(conn.baseURL, upstream) {
 			endpoint = "/systemone"
+		}
+	}
+	var voiceAdapter voiceAdapter
+	var voiceUp *voiceUpstream
+	if operation == "speech" || operation == "transcription" {
+		var aerr error
+		voiceAdapter, aerr = voiceAdapterFor(conn.apiFormat)
+		if aerr != nil {
+			writeErr(w, http.StatusBadRequest, aerr.Error())
+			return
+		}
+		voiceReq := voiceRequest{model: upstream, input: "verloc connectivity check"}
+		if operation == "speech" {
+			voiceReq.voice = req.Voice
+			voiceUp, aerr = voiceAdapter.encodeSpeech(voiceReq, upstream)
+		} else {
+			voiceReq.raw, voiceReq.contentType = silentWAVMultipart(upstream)
+			voiceUp, aerr = voiceAdapter.encodeTranscription(voiceReq, upstream)
+		}
+		if aerr != nil {
+			writeErr(w, http.StatusBadRequest, aerr.Error())
+			return
 		}
 	}
 	targetURL, model, cloudflareEnvelope, err := inferenceTarget(conn.baseURL, conn.apiFormat, upstream, endpoint)
@@ -481,26 +514,35 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload []byte
-	switch endpoint {
-	case "/systemone":
-		payload, _ = json.Marshal(map[string]any{
-			"model": model, "state": "This is a connectivity check.",
-			"questions": map[string]any{"reachable": map[string]string{
-				"type": "noul", "instructions": "Is this a connectivity check?",
-			}},
-		})
-	case "/embeddings":
-		payload, _ = json.Marshal(map[string]any{"model": model, "input": []string{"verloc connectivity check"}})
-	case "/images/generations":
-		payload, _ = json.Marshal(map[string]any{
-			"model": model, "prompt": "A simple connectivity test: one small green square centered on a white background.",
-			"n": 1,
-		})
-	default:
-		payload, _ = json.Marshal(map[string]any{
-			"model": model, "messages": []map[string]string{{"role": "user", "content": "Reply with the word PONG"}},
-			"max_tokens": maxTokens, "stream": false,
-		})
+	contentType := "application/json"
+	if voiceUp != nil {
+		targetURL = voiceUpstreamURL(conn.baseURL, voiceUp.path)
+		if voiceUp.query != nil {
+			targetURL += "?" + voiceUp.query.Encode()
+		}
+		payload, contentType = voiceUp.body, voiceUp.contentType
+	} else {
+		switch endpoint {
+		case "/systemone":
+			payload, _ = json.Marshal(map[string]any{
+				"model": model, "state": "This is a connectivity check.",
+				"questions": map[string]any{"reachable": map[string]string{
+					"type": "noul", "instructions": "Is this a connectivity check?",
+				}},
+			})
+		case "/embeddings":
+			payload, _ = json.Marshal(map[string]any{"model": model, "input": []string{"verloc connectivity check"}})
+		case "/images/generations":
+			payload, _ = json.Marshal(map[string]any{
+				"model": model, "prompt": "A simple connectivity test: one small green square centered on a white background.",
+				"n": 1,
+			})
+		default:
+			payload, _ = json.Marshal(map[string]any{
+				"model": model, "messages": []map[string]string{{"role": "user", "content": "Reply with the word PONG"}},
+				"max_tokens": maxTokens, "stream": false,
+			})
+		}
 	}
 	client := probeClient(45, conn.allowPrivate)
 	defer client.CloseIdleConnections()
@@ -510,7 +552,15 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.setHeaders(upReq)
-	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Content-Type", contentType)
+	if voiceUp != nil {
+		upReq.Header.Set("Accept", "*/*")
+		for k, vals := range voiceUp.header {
+			for _, v := range vals {
+				upReq.Header.Set(k, v)
+			}
+		}
+	}
 	start := time.Now()
 	resp, err := client.Do(upReq)
 	limit := int64(1 << 18)
@@ -550,6 +600,30 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 			"ok": false, "status": resp.StatusCode, "latency_ms": latMs, "kind": operation,
 			"error": truncate(msg, 300), "hint": testHint(resp.StatusCode, string(body)),
 		})
+		return
+	}
+	if operation == "speech" {
+		// Binary audio: never returned, only validated and measured.
+		textual := isTextualContentType(resp.Header.Get("Content-Type"))
+		result := map[string]any{"ok": len(body) > 0 && !textual, "status": 200, "latency_ms": latMs, "kind": operation,
+			"audio_bytes": len(body), "content_type": truncate(resp.Header.Get("Content-Type"), 80)}
+		if !result["ok"].(bool) {
+			result["error"] = "upstream returned no audio"
+		}
+		log.Printf("[admin] test upstream=%s kind=%s ok=%v lat=%dms bytes=%d", upstream, operation, result["ok"], latMs, len(body))
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if operation == "transcription" {
+		_, duration, derr := voiceAdapter.decodeTranscription(body, "json")
+		result := map[string]any{"ok": derr == nil, "status": 200, "latency_ms": latMs, "kind": operation}
+		if derr != nil {
+			result["error"] = "upstream returned an invalid transcription response"
+		} else if duration != nil {
+			result["audio_seconds"] = *duration
+		}
+		log.Printf("[admin] test upstream=%s kind=%s ok=%v lat=%dms", upstream, operation, result["ok"], latMs)
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	if operation != "chat" {

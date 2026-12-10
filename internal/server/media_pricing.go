@@ -35,6 +35,10 @@ type MediaPriceSnapshot struct {
 	ImagePrices *ImagePricing `json:"image_prices,omitempty"`
 	Size        string        `json:"size,omitempty"`
 	Quality     string        `json:"quality,omitempty"`
+	// Voice rates: USD per 1M characters and USD per audio second, as
+	// decimal strings (explicit zero is free, absent is unknown).
+	PerMillionChars string `json:"per_million_chars,omitempty"`
+	PerSecond       string `json:"per_second,omitempty"`
 }
 
 func decimalRate(s string) (*big.Rat, bool) {
@@ -86,6 +90,15 @@ func priceSnapshot(price requestPrice, image *float64, p *ImagePricing) *MediaPr
 		s.Output = strconv.FormatFloat(price.output, 'f', -1, 64)
 		s.Cache = strconv.FormatFloat(price.cache, 'f', -1, 64)
 	}
+	return s
+}
+
+// withVoiceRates attaches the optional voice rates to a media snapshot.
+func (s *MediaPriceSnapshot) withVoiceRates(perMillionChars, perSecond *float64) *MediaPriceSnapshot {
+	if s == nil {
+		s = &MediaPriceSnapshot{}
+	}
+	s.PerMillionChars, s.PerSecond = voicePriceStrings(perMillionChars, perSecond)
 	return s
 }
 

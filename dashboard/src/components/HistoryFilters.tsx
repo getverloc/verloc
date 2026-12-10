@@ -71,7 +71,7 @@ export function HistoryFilters({ filters, onChange, onRefresh, busy }: { filters
       <FilterSelectField id="hf-status" label="Status" placeholder="All outcomes" value={filters.status}
         options={[{ value: 'ok', label: 'Successful' }, { value: 'error', label: 'Failed' }]} onChange={(v) => update('status', v)} />
       <FilterSelectField id="hf-endpoint" label="Endpoint" placeholder="All endpoints" value={filters.endpoint}
-        options={['chat', 'responses', 'systemone', 'embeddings', 'images/generations', 'images/edits', 'unknown'].map((value) => ({ value, label: value === 'unknown' ? 'Unknown / legacy' : value }))} onChange={(v) => update('endpoint', v)} />
+        options={['chat', 'responses', 'systemone', 'embeddings', 'images/generations', 'images/edits', 'audio/speech', 'audio/transcriptions', 'unknown'].map((value) => ({ value, label: value === 'unknown' ? 'Unknown / legacy' : value }))} onChange={(v) => update('endpoint', v)} />
     </div>
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-edge-700 pt-4">
       <div className="space-y-1 text-[10px] text-edge-400"><p className="text-edge-200">{activeCount ? `${activeCount} active ${activeCount === 1 ? 'filter' : 'filters'}` : 'All dimensions included'}</p><p id="hf-window-note">A custom From time overrides the global window. Dates use your local timezone.</p></div>

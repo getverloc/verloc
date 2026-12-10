@@ -61,9 +61,23 @@ export interface ReqRecord {
   images?: number;
   images_known?: boolean;
   cost_source?: string;
-  price_snapshot?: { input?: string; output?: string; cache?: string; image?: number; image_prices?: ImagePricing; size?: string; quality?: string };
+  price_snapshot?: {
+    input?: string;
+    output?: string;
+    cache?: string;
+    image?: number;
+    image_prices?: ImagePricing;
+    per_million_chars?: string;
+    per_second?: string;
+    size?: string;
+    quality?: string;
+  };
   upstream_request_id?: string;
   media_tokens?: { text_input: number; image_input: number; text_output: number; image_output: number };
+  characters?: number;
+  audio_seconds?: number;
+  audio_bytes?: number;
+  usage_source?: string;
   outcome?: string;
   usage_known?: boolean;
   cost_known?: boolean;
@@ -256,7 +270,7 @@ export interface AdminProvider {
   name: string;
   disabled?: boolean;
   base_url: string;
-  api_format?: 'openai' | 'systemone';
+  api_format?: 'openai' | 'systemone' | 'fish' | 'elevenlabs';
   auth_header: string;
   auth_header_format: string;
   cooldown_seconds: number;
@@ -312,6 +326,8 @@ export interface AdminModel {
   pricing_cache: number;
   pricing_image?: number | null;
   image_prices?: ImagePricing;
+  pricing_per_million_chars?: number | null;
+  pricing_per_audio_second?: number | null;
   has_meta: boolean;
   embedded: boolean;
 }
@@ -407,7 +423,7 @@ export interface ProbeConn {
   backend?: string;
   base_url?: string;
   api_key?: string;
-  api_format?: 'openai' | 'systemone';
+  api_format?: 'openai' | 'systemone' | 'fish' | 'elevenlabs';
   account_id?: string;
   auth_header?: string;
   auth_header_format?: string;
@@ -420,12 +436,15 @@ export interface TestResult {
   ok: boolean;
   status: number;
   latency_ms: number;
-  kind?: 'chat' | 'images' | 'embeddings';
+  kind?: 'chat' | 'images' | 'embeddings' | 'speech' | 'transcription';
   reply?: string;
   error?: string;
   hint?: string;
   images?: number;
   images_known?: boolean;
+  audio_bytes?: number;
+  content_type?: string;
+  audio_seconds?: number;
   usage_known?: boolean;
   tok_in?: number;
   tok_out?: number;
@@ -438,7 +457,8 @@ export const discoverUpstreamModels = (body: ProbeConn) =>
   }, 60000);
 
 export const testUpstreamModel = (body: ProbeConn & {
-  upstream: string; max_tokens?: number; operation?: 'chat' | 'images' | 'embeddings'; confirm_image_spend?: boolean;
+  upstream: string; max_tokens?: number; operation?: 'chat' | 'images' | 'embeddings' | 'speech' | 'transcription';
+  confirm_image_spend?: boolean; confirm_audio_spend?: boolean; voice?: string;
 }) =>
   adminJSON<TestResult>('/dash/api/admin/test', {
     method: 'POST', body: JSON.stringify(body),
@@ -579,6 +599,12 @@ export const fmtTokens = (n: number) => {
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
   return String(Math.round(n || 0));
+};
+export const fmtBytes = (n?: number) => {
+  if (n == null || !Number.isFinite(n) || n < 0) return '—';
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return `${Math.round(n)} B`;
 };
 export const fmtMs = (n?: number) => {
   if (!n || n <= 0) return '—';

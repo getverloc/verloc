@@ -124,6 +124,28 @@ func extractStructuredErrorMessage(body []byte) string {
 		if json.Unmarshal(env.Detail, &detailStr) == nil && strings.TrimSpace(detailStr) != "" {
 			return detailStr
 		}
+		// ElevenLabs: {"detail": {"message": "..."}} or {"detail": {"status": "...", "message": "..."}}.
+		var detailObj struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(env.Detail, &detailObj) == nil && strings.TrimSpace(detailObj.Message) != "" {
+			return detailObj.Message
+		}
+		// FastAPI validation errors: {"detail": [{"loc": [...], "msg": "...", "type": "..."}]}.
+		var detailList []struct {
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
+		}
+		if json.Unmarshal(env.Detail, &detailList) == nil {
+			for _, d := range detailList {
+				if msg := strings.TrimSpace(d.Message); msg != "" {
+					return msg
+				}
+				if msg := strings.TrimSpace(d.Msg); msg != "" {
+					return msg
+				}
+			}
+		}
 	}
 	for _, e := range env.Errors {
 		if strings.TrimSpace(e.Message) != "" {
@@ -200,9 +222,11 @@ func newRuntimeState(cfg *Config, backends map[string]*backend) *runtimeState {
 		var price requestPrice
 		var image *float64
 		var imagePrices *ImagePricing
+		var perChars, perSecond *float64
 		if meta := cfg.ModelMeta[id]; meta != nil {
 			price = requestPrice{known: meta.PricingKnown == nil || *meta.PricingKnown, input: meta.PricingInput, output: meta.PricingOutput, cache: meta.PricingCache}
 			image, imagePrices = meta.PricingImage, meta.ImagePrices
+			perChars, perSecond = meta.PricingPerMillionChars, meta.PricingPerSecond
 		} else if model := catalog.Lookup(id); model != nil {
 			p := model.PricingPerMillion
 			price = requestPrice{known: model.PricingKnown, input: p.Input, output: p.Output, cache: p.CacheRead}
@@ -213,7 +237,7 @@ func newRuntimeState(cfg *Config, backends map[string]*backend) *runtimeState {
 			}
 		}
 		rt.modelPrices[id] = price
-		rt.mediaPrices[id] = priceSnapshot(price, image, imagePrices)
+		rt.mediaPrices[id] = priceSnapshot(price, image, imagePrices).withVoiceRates(perChars, perSecond)
 		target := primaryTarget(cfg, mapped).key()
 		if previous, exists := rt.targetMediaPrices[target]; exists && !reflect.DeepEqual(previous, rt.mediaPrices[id]) {
 			rt.targetMediaPrices[target] = &MediaPriceSnapshot{}
@@ -359,11 +383,24 @@ func isCloudflareClef(baseURL, upstream string) bool {
 
 // inferenceTarget keeps native API routing separate from chat normalization.
 // Account placeholders remain intact until the credential is selected.
+// voiceFormat reports whether a provider speaks a voice API. Voice providers
+// are only valid on the audio endpoints: their request shapes are not
+// OpenAI chat, so a chat request routed there must fail before any attempt.
+func voiceFormat(apiFormat string) bool { return apiFormat == "fish" || apiFormat == "elevenlabs" }
+
+// voiceEndpoint reports whether an inference endpoint is a voice operation.
+func voiceEndpoint(endpoint string) bool {
+	return endpoint == "/audio/speech" || endpoint == "/audio/transcriptions"
+}
+
 func inferenceTarget(baseURL, apiFormat, upstream, endpoint string) (url, model string, cloudflareEnvelope bool, err error) {
 	base := strings.TrimRight(baseURL, "/")
 	clef := isCloudflareClef(base, upstream)
 	native := apiFormat == "systemone" || clef
 	if (endpoint == "/systemone") != native {
+		return "", "", false, errors.New("model does not support this inference endpoint")
+	}
+	if voiceFormat(apiFormat) && !voiceEndpoint(endpoint) || voiceEndpoint(endpoint) && !voiceFormat(apiFormat) {
 		return "", "", false, errors.New("model does not support this inference endpoint")
 	}
 	if clef {

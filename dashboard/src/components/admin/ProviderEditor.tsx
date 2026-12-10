@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Textarea } from '../ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { Check } from 'lucide-react';
-import { revealForm, type EditorActions } from './shared';
+import { API_FORMAT_LABELS, parseAPIFormat, revealForm, type EditorActions } from './shared';
 import type { ProviderEditorState } from './useProviderEditor';
 
 type ProviderEditorProps = ProviderEditorState & Pick<EditorActions, 'run' | 'setConfirm'> & { busy: boolean };
@@ -20,6 +20,7 @@ export function ProviderEditor({ editProvider, setEditProvider, originalProvider
   const editingExistingProvider = !!originalProviderName;
   useEffect(() => { revealForm(providerFormRef.current); }, [originalProviderName]);
   if (!editProvider) return null;
+  const apiFormat = parseAPIFormat(editProvider.api_format);
   return (
             <Card ref={providerFormRef} className="order-first min-w-0 gap-0 border-edge-600 bg-edge-900 py-0 xl:order-last">
               <CardHeader className="gap-2 border-b border-edge-700 bg-edge-950 p-5">
@@ -39,13 +40,15 @@ export function ProviderEditor({ editProvider, setEditProvider, originalProvider
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="ep-api-format">API format</FieldLabel>
-                  <Select value={editProvider.api_format || 'openai'} onValueChange={(value) => setEditProvider({ ...editProvider, api_format: value === 'systemone' ? 'systemone' : 'openai' })}>
+                  <Select value={apiFormat} onValueChange={(value) => setEditProvider({ ...editProvider, api_format: parseAPIFormat(value) })}>
                     <SelectTrigger id="ep-api-format" aria-label="Provider API format">
-                      <SelectValue>{editProvider.api_format === 'systemone' ? 'System One (typed questions)' : 'OpenAI-compatible'}</SelectValue>
+                      <SelectValue>{API_FORMAT_LABELS[apiFormat]}</SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="openai">OpenAI-compatible</SelectItem>
-                      <SelectItem value="systemone">System One (typed questions)</SelectItem>
+                      <SelectItem value="openai">{API_FORMAT_LABELS.openai}</SelectItem>
+                      <SelectItem value="systemone">{API_FORMAT_LABELS.systemone}</SelectItem>
+                      <SelectItem value="fish">{API_FORMAT_LABELS.fish}</SelectItem>
+                      <SelectItem value="elevenlabs">{API_FORMAT_LABELS.elevenlabs}</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>

@@ -3,9 +3,10 @@ import { upsertAdminModel, type AdminModel, type AdminProvider, type RoutePolicy
 import { hasPriceField, type EditorActions } from './shared';
 import type { ModelCapabilitiesDraft } from './ModelCapabilities';
 
-type ModelDraft = Partial<Omit<AdminModel, 'context_window' | 'max_tokens' | 'pricing_input' | 'pricing_output' | 'pricing_cache' | 'pricing_image'>> & ModelCapabilitiesDraft & {
+type ModelDraft = Partial<Omit<AdminModel, 'context_window' | 'max_tokens' | 'pricing_input' | 'pricing_output' | 'pricing_cache' | 'pricing_image' | 'pricing_per_million_chars' | 'pricing_per_audio_second'>> & ModelCapabilitiesDraft & {
   id: string; context_window?: string; max_tokens?: string;
   pricing_input?: string; pricing_output?: string; pricing_cache?: string; pricing_image?: string;
+  pricing_per_million_chars?: string; pricing_per_audio_second?: string;
   routing_strategy?: 'ordered' | 'latency' | 'weighted';
   routing_primary_weight?: string;
   routing_hedge_delay_ms?: string;
@@ -48,7 +49,7 @@ export function useModelEditor({ providers, models, run, setErr, setConfirm }: E
       return;
     }
     const existing = models.find((model) => model.id === editModel.id.trim());
-    for (const value of [editModel.pricing_input, editModel.pricing_output, editModel.pricing_cache, editModel.pricing_image]) {
+    for (const value of [editModel.pricing_input, editModel.pricing_output, editModel.pricing_cache, editModel.pricing_image, editModel.pricing_per_million_chars, editModel.pricing_per_audio_second]) {
       if (value?.trim() && (!Number.isFinite(Number(value)) || Number(value) < 0)) {
         setErr('Prices must be finite, non-negative USD values');
         return;
@@ -119,6 +120,8 @@ export function useModelEditor({ providers, models, run, setErr, setConfirm }: E
       ...(editModel.pricing_output?.trim() ? { pricing_output: Number(editModel.pricing_output) } : {}),
       ...(editModel.pricing_cache?.trim() ? { pricing_cache: Number(editModel.pricing_cache) } : {}),
       ...(editModel.pricing_image?.trim() ? { pricing_image: Number(editModel.pricing_image) } : { clear_image_price: true }),
+      ...(editModel.pricing_per_million_chars?.trim() ? { pricing_per_million_chars: Number(editModel.pricing_per_million_chars) } : { clear_char_price: true }),
+      ...(editModel.pricing_per_audio_second?.trim() ? { pricing_per_audio_second: Number(editModel.pricing_per_audio_second) } : { clear_second_price: true }),
       image_prices: editModel.image_prices || {},
       ...(editModel.operations !== undefined ? { operations: editModel.operations } : {}),
     };
@@ -140,6 +143,7 @@ export function useModelEditor({ providers, models, run, setErr, setConfirm }: E
       id: '', backend: providers[0]?.name || '', upstream: '',
       name: '', context_window: '', max_tokens: '', tags_text: '',
       pricing_input: '', pricing_output: '', pricing_cache: '', pricing_image: '',
+      pricing_per_million_chars: '', pricing_per_audio_second: '',
       routing_strategy: 'ordered', routing_primary_weight: '', routing_hedge_delay_ms: '', routing_max_hedges: '',
     });
   };
@@ -154,6 +158,8 @@ export function useModelEditor({ providers, models, run, setErr, setConfirm }: E
       pricing_output: hasPriceField(model, 'output') ? String(model.pricing_output) : '',
       pricing_cache: hasPriceField(model, 'cache_read') ? String(model.pricing_cache) : '',
       pricing_image: model.pricing_image != null ? String(model.pricing_image) : '',
+      pricing_per_million_chars: model.pricing_per_million_chars != null ? String(model.pricing_per_million_chars) : '',
+      pricing_per_audio_second: model.pricing_per_audio_second != null ? String(model.pricing_per_audio_second) : '',
       routing_strategy: strat === 'latency' || strat === 'weighted' ? strat : 'ordered',
       routing_primary_weight: model.routing?.primary_weight ? String(model.routing.primary_weight) : '',
       routing_hedge_delay_ms: model.routing?.hedge_delay_ms ? String(model.routing.hedge_delay_ms) : '',

@@ -61,8 +61,8 @@ func applyProviderRequest(cfg *Config, req providerUpsertReq) error {
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return fmt.Errorf("base_url must be an HTTP(S) endpoint without credentials, query, or fragment")
 	}
-	if req.APIFormat != "" && req.APIFormat != "openai" && req.APIFormat != "systemone" {
-		return fmt.Errorf("api_format must be openai or systemone")
+	if req.APIFormat != "" && req.APIFormat != "openai" && req.APIFormat != "systemone" && req.APIFormat != "fish" && req.APIFormat != "elevenlabs" {
+		return fmt.Errorf("api_format must be openai, systemone, fish, or elevenlabs")
 	}
 	if strings.ContainsAny(req.AuthHeader+req.AuthHeaderFormat, "\r\n") || (req.AuthHeader != "" && !validAuthHeaderName(req.AuthHeader)) {
 		return fmt.Errorf("invalid authentication header")
@@ -171,9 +171,9 @@ func normalizeOperations(ops []string) ([]string, error) {
 	for _, op := range ops {
 		op = strings.TrimSpace(op)
 		switch op {
-		case "chat", "embeddings", "images":
+		case "chat", "embeddings", "images", "speech", "transcription":
 		default:
-			return nil, fmt.Errorf("operations must be chat, embeddings, or images")
+			return nil, fmt.Errorf("operations must be chat, embeddings, images, speech, or transcription")
 		}
 		if seen[op] {
 			continue
@@ -204,6 +204,9 @@ func applyModelRequest(cfg *Config, req modelUpsertReq, overwrite bool) error {
 	}
 	if req.PricingImage != nil && (!finitePrice(*req.PricingImage) || *req.PricingImage < 0 || *req.PricingImage > 1e9) {
 		return fmt.Errorf("image pricing must be between 0 and 1000000000 USD per image")
+	}
+	if err := validateVoicePricing(req.PricingPerMillionChars, req.PricingPerSecond); err != nil {
+		return err
 	}
 	operations, err := normalizeOperations(req.Operations)
 	if err != nil {
@@ -266,7 +269,7 @@ func applyModelRequest(cfg *Config, req modelUpsertReq, overwrite bool) error {
 	if !finitePricePtr(req.PricingInput) || !finitePricePtr(req.PricingOutput) || !finitePricePtr(req.PricingCache) {
 		return fmt.Errorf("model %q pricing must be a finite number", req.ID)
 	}
-	meta := &ModelMeta{Name: req.Name, Description: req.Description, OwnedBy: req.OwnedBy, Upstream: req.Upstream, ContextWindow: req.ContextWindow, MaxTokens: req.MaxTokens, Tags: req.Tags, Attachment: req.Attachment, Reasoning: req.Reasoning, Temperature: req.Temperature, Modalities: req.Modalities, Operations: operations, PricingInput: price(req.PricingInput), PricingOutput: price(req.PricingOutput), PricingCache: price(cachePrice), PricingImage: req.PricingImage, ImagePrices: req.ImagePrices, PricingKnown: &pricingKnown, Routing: routing}
+	meta := &ModelMeta{Name: req.Name, Description: req.Description, OwnedBy: req.OwnedBy, Upstream: req.Upstream, ContextWindow: req.ContextWindow, MaxTokens: req.MaxTokens, Tags: req.Tags, Attachment: req.Attachment, Reasoning: req.Reasoning, Temperature: req.Temperature, Modalities: req.Modalities, Operations: operations, PricingInput: price(req.PricingInput), PricingOutput: price(req.PricingOutput), PricingCache: price(cachePrice), PricingImage: req.PricingImage, ImagePrices: req.ImagePrices, PricingPerMillionChars: req.PricingPerMillionChars, PricingPerSecond: req.PricingPerSecond, PricingKnown: &pricingKnown, Routing: routing}
 	for _, field := range []struct {
 		key   string
 		value *float64
@@ -294,6 +297,12 @@ func applyModelRequest(cfg *Config, req modelUpsertReq, overwrite bool) error {
 		}
 		if req.PricingImage == nil && !req.ClearImagePrice {
 			meta.PricingImage = previous.PricingImage
+		}
+		if req.PricingPerMillionChars == nil && !req.ClearCharPrice {
+			meta.PricingPerMillionChars = previous.PricingPerMillionChars
+		}
+		if req.PricingPerSecond == nil && !req.ClearSecondPrice {
+			meta.PricingPerSecond = previous.PricingPerSecond
 		}
 		if req.ImagePrices == nil {
 			meta.ImagePrices = previous.ImagePrices
