@@ -16,10 +16,71 @@ type Hub struct {
 	subs     map[chan map[string]any]bool
 	subCount atomic.Int32
 	closed   bool
+	active   map[uint64]activeInference
+	revision uint64
 }
 
 func NewHub() *Hub {
 	return &Hub{subs: map[chan map[string]any]bool{}}
+}
+
+type activeInference struct {
+	ID        uint64 `json:"id"`
+	Endpoint  string `json:"endpoint"`
+	StartedAt int64  `json:"started_at"`
+}
+
+type inFlightSnapshot struct {
+	Revision uint64            `json:"revision"`
+	Active   []activeInference `json:"active"`
+}
+
+// trackInference runs after client authentication at the inference handlers.
+// The deferred completion also runs for validation failures and canceled streams.
+func (s *Server) trackInference(endpoint string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h := s.hub
+		if h != nil {
+			id := h.beginInference(endpoint)
+			defer h.finishInference(id)
+		}
+		next.ServeHTTP(w, r)
+	}
+}
+
+func (h *Hub) startSnapshot() inFlightSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	snapshot := inFlightSnapshot{Revision: h.revision, Active: make([]activeInference, 0, len(h.active))}
+	for _, request := range h.active {
+		snapshot.Active = append(snapshot.Active, request)
+	}
+	return snapshot
+}
+
+func (h *Hub) beginInference(endpoint string) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.revision++
+	request := activeInference{ID: h.revision, Endpoint: endpoint, StartedAt: time.Now().UnixMilli()}
+	if h.active == nil {
+		h.active = make(map[uint64]activeInference)
+	}
+	h.active[request.ID] = request
+	if len(h.subs) > 0 {
+		h.broadcastLocked(map[string]any{"type": "request_start", "revision": h.revision, "request": request})
+	}
+	return request.ID
+}
+
+func (h *Hub) finishInference(id uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.active, id)
+	h.revision++
+	if len(h.subs) > 0 {
+		h.broadcastLocked(map[string]any{"type": "request_complete", "revision": h.revision, "id": id})
+	}
 }
 
 // maxHubSubscribers bounds concurrent SSE subscribers. Each one costs a
@@ -87,6 +148,10 @@ func (h *Hub) Publish(msg map[string]any) {
 		e.Event = safeKeyEvent(e.Event)
 		msg["event"] = e
 	}
+	h.broadcastLocked(msg)
+}
+
+func (h *Hub) broadcastLocked(msg map[string]any) {
 	for ch := range h.subs {
 		select {
 		case ch <- msg:
@@ -120,7 +185,7 @@ func (h *Hub) SubCount() int {
 
 // ServeSSE upgrades the request to a text/event-stream and streams hub
 // events as SSE frames. A heartbeat comment keeps proxies from closing
-// idle connections.
+// idle connections and resyncs subscribers that dropped an event.
 func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, hdr func() map[string]any) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -143,7 +208,9 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, hdr func() map[st
 
 	// Send an initial snapshot so the client has state immediately.
 	if hdr != nil {
-		if !writeSSE(w, flusher, "init", hdr()) {
+		initial := hdr()
+		initial["in_flight"] = h.startSnapshot()
+		if !writeSSE(w, flusher, "init", initial) {
 			return
 		}
 	}
@@ -155,7 +222,7 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, hdr func() map[st
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			if !writeWithDeadline(w, flusher, []byte(": ping\n\n")) {
+			if !writeSSE(w, flusher, "in_flight", h.startSnapshot()) {
 				return // client stopped reading; reap the goroutine
 			}
 		case msg, open := <-ch:
