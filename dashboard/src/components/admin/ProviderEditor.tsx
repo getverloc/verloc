@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Textarea } from '../ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { Check } from 'lucide-react';
-import { API_FORMAT_LABELS, parseAPIFormat, revealForm, type EditorActions } from './shared';
+import { API_FORMAT_LABELS, defaultAuthPlaceholders, parseAPIFormat, revealForm, type EditorActions } from './shared';
 import type { ProviderEditorState } from './useProviderEditor';
 
 type ProviderEditorProps = ProviderEditorState & Pick<EditorActions, 'run' | 'setConfirm'> & { busy: boolean };
@@ -21,6 +21,7 @@ export function ProviderEditor({ editProvider, setEditProvider, originalProvider
   useEffect(() => { revealForm(providerFormRef.current); }, [originalProviderName]);
   if (!editProvider) return null;
   const apiFormat = parseAPIFormat(editProvider.api_format);
+  const placeholders = defaultAuthPlaceholders(apiFormat);
   return (
             <Card ref={providerFormRef} className="order-first min-w-0 gap-0 border-edge-600 bg-edge-900 py-0 xl:order-last">
               <CardHeader className="gap-2 border-b border-edge-700 bg-edge-950 p-5">
@@ -36,7 +37,7 @@ export function ProviderEditor({ editProvider, setEditProvider, originalProvider
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="ep-base">Base URL</FieldLabel>
-                  <Input id="ep-base" value={editProvider.base_url || ''} onChange={(e) => setEditProvider({ ...editProvider, base_url: e.target.value })} placeholder="https://api.example.com/v1" className="font-mono" />
+                  <Input id="ep-base" value={editProvider.base_url || ''} onChange={(e) => setEditProvider({ ...editProvider, base_url: e.target.value })} placeholder={placeholders.baseUrl} className="font-mono" />
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="ep-api-format">API format</FieldLabel>
@@ -55,11 +56,11 @@ export function ProviderEditor({ editProvider, setEditProvider, originalProvider
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor="ep-auth-header">Auth header</FieldLabel>
-                    <Input id="ep-auth-header" value={editProvider.auth_header || ''} onChange={(e) => setEditProvider({ ...editProvider, auth_header: e.target.value })} placeholder="Authorization (default)" />
+                    <Input id="ep-auth-header" value={editProvider.auth_header || ''} onChange={(e) => setEditProvider({ ...editProvider, auth_header: e.target.value })} placeholder={placeholders.header} />
                   </Field>
                   <Field>
                     <FieldLabel htmlFor="ep-auth-format">Auth format (%s = key)</FieldLabel>
-                    <Input id="ep-auth-format" value={editProvider.auth_header_format || ''} onChange={(e) => setEditProvider({ ...editProvider, auth_header_format: e.target.value })} placeholder="Bearer %s (default)" />
+                    <Input id="ep-auth-format" value={editProvider.auth_header_format || ''} onChange={(e) => setEditProvider({ ...editProvider, auth_header_format: e.target.value })} placeholder={placeholders.format} />
                   </Field>
                 </div>
                 <p className="border-b border-edge-700 pb-2 text-[10px] uppercase tracking-[0.14em] text-chart-3">02 / Limits + protocol</p>

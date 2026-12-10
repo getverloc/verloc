@@ -300,6 +300,10 @@ func metaToModelInfo(id string, meta *ModelMeta, mapVal string) modelInfo {
 			typeName = "image"
 		case "embeddings":
 			typeName = "embedding"
+		case "speech":
+			typeName = "speech"
+		case "transcription":
+			typeName = "transcription"
 		}
 	}
 	return modelInfo{

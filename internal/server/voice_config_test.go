@@ -53,6 +53,13 @@ func TestEmptyOperationsDoNotAuthorizeVoice(t *testing.T) {
 	if !modelSupportsOperation(cfg, "m", "speech") || modelSupportsOperation(cfg, "m", "chat") {
 		t.Error("explicit speech opt-in must restrict operations")
 	}
+	if info := metaToModelInfo("m", cfg.ModelMeta["m"], "fish:s3-pro"); info.Type != "speech" {
+		t.Errorf("metaToModelInfo speech Type=%q want speech", info.Type)
+	}
+	cfg.ModelMeta["m"].Operations = []string{"transcription"}
+	if info := metaToModelInfo("m", cfg.ModelMeta["m"], "fish:transcribe-2-pro"); info.Type != "transcription" {
+		t.Errorf("metaToModelInfo transcription Type=%q want transcription", info.Type)
+	}
 }
 
 func TestVoiceFormatRejectedOnChatEndpoint(t *testing.T) {

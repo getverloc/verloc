@@ -21,6 +21,16 @@ export function parseAPIFormat(value: string | null | undefined): ProviderAPIFor
   return 'openai';
 }
 
+export function defaultAuthPlaceholders(apiFormat: ProviderAPIFormat): { header: string; format: string; baseUrl: string } {
+  if (apiFormat === 'elevenlabs') {
+    return { header: 'xi-api-key (default)', format: '%s (default)', baseUrl: 'https://api.elevenlabs.io' };
+  }
+  if (apiFormat === 'fish') {
+    return { header: 'Authorization (default)', format: 'Bearer %s (default)', baseUrl: 'https://api.fish.audio' };
+  }
+  return { header: 'Authorization (default)', format: 'Bearer %s (default)', baseUrl: 'https://api.example.com/v1' };
+}
+
 export const SUPPORTED_MODEL_KINDS = ['chat', 'images', 'embeddings', 'systemone', 'speech', 'transcription'] as const;
 
 export function isSupportedModelKind(kind?: string): boolean {

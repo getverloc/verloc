@@ -13,7 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { Textarea } from '../ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { ArrowRight, Check, FlaskConical, Search, Sparkles } from 'lucide-react';
-import { API_FORMAT_LABELS, emptyMeta, fillMetaGaps, findCatalogMatch, firstProbeKey, formatModelKindLabel, isSupportedModelKind, metaFromHint, metaFromMatch, parseAPIFormat, parseKeyLine, PROVIDER_PRESETS, suggestVerlocId, uniquePrefix, type PendingConfirm, type ProviderAPIFormat, type ProviderPreset, type WizMeta } from './shared';
+import { API_FORMAT_LABELS, defaultAuthPlaceholders, emptyMeta, fillMetaGaps, findCatalogMatch, firstProbeKey, formatModelKindLabel, isSupportedModelKind, metaFromHint, metaFromMatch, parseAPIFormat, parseKeyLine, PROVIDER_PRESETS, suggestVerlocId, uniquePrefix, type PendingConfirm, type ProviderAPIFormat, type ProviderPreset, type WizMeta } from './shared';
 import { ModelCapabilities } from './ModelCapabilities';
 
 type OnboardingWizardProps = {
@@ -569,7 +569,7 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                     </Field>
                     <Field>
                       <FieldLabel htmlFor="wiz-base">Base URL</FieldLabel>
-                      <Input id="wiz-base" value={wBase} onChange={(e) => setWBase(e.target.value)} placeholder="https://api.example.com/v1" className="font-mono" />
+                      <Input id="wiz-base" value={wBase} onChange={(e) => setWBase(e.target.value)} placeholder={defaultAuthPlaceholders(wAPIFormat).baseUrl} className="font-mono" />
                       <FieldDescription>Usually ends in /v1 (Fish Audio and ElevenLabs use the API root without /v1).</FieldDescription>
                     </Field>
                   </div>
@@ -612,11 +612,11 @@ export function OnboardingWizard({ open: wizOpen, onOpenChange: setWizOpen, prov
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <Field>
                           <FieldLabel htmlFor="wiz-auth-header">Auth header</FieldLabel>
-                          <Input id="wiz-auth-header" value={wAuthH} onChange={(e) => setWAuthH(e.target.value)} placeholder="Authorization (default)" />
+                          <Input id="wiz-auth-header" value={wAuthH} onChange={(e) => setWAuthH(e.target.value)} placeholder={defaultAuthPlaceholders(wAPIFormat).header} />
                         </Field>
                         <Field>
                           <FieldLabel htmlFor="wiz-auth-format">Auth format (%s = key)</FieldLabel>
-                          <Input id="wiz-auth-format" value={wAuthF} onChange={(e) => setWAuthF(e.target.value)} placeholder="Bearer %s (default)" />
+                          <Input id="wiz-auth-format" value={wAuthF} onChange={(e) => setWAuthF(e.target.value)} placeholder={defaultAuthPlaceholders(wAPIFormat).format} />
                         </Field>
                       </div>
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
