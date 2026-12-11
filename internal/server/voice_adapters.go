@@ -58,12 +58,84 @@ type voiceAdapter interface {
 
 func voiceAdapterFor(apiFormat string) (voiceAdapter, error) {
 	switch apiFormat {
+	case "", "openai":
+		return openaiVoiceAdapter{}, nil
 	case "fish":
 		return fishVoiceAdapter{}, nil
 	case "elevenlabs":
 		return elevenLabsVoiceAdapter{}, nil
 	}
 	return nil, errors.New("provider does not support voice endpoints")
+}
+
+type openaiVoiceAdapter struct{}
+
+func (openaiVoiceAdapter) encodeSpeech(req voiceRequest, upstreamModel string) (*voiceUpstream, error) {
+	body := map[string]any{"model": upstreamModel, "input": req.input}
+	if req.voice != "" {
+		body["voice"] = req.voice
+	}
+	if req.responseFormat != "" {
+		body["response_format"] = req.responseFormat
+	}
+	if req.speed != nil {
+		body["speed"] = *req.speed
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return &voiceUpstream{
+		path:        "/audio/speech",
+		header:      http.Header{},
+		body:        raw,
+		contentType: "application/json",
+		billedChars: uint64(utf8.RuneCountInString(req.input)),
+	}, nil
+}
+
+func (openaiVoiceAdapter) encodeTranscription(req voiceRequest, upstreamModel string) (*voiceUpstream, error) {
+	form, contentType, err := rebuildVoiceMultipart(req.raw, req.contentType, "model", upstreamModel, "file", "language", req.language)
+	if err != nil {
+		return nil, err
+	}
+	return &voiceUpstream{
+		path:        "/audio/transcriptions",
+		header:      http.Header{},
+		body:        form,
+		contentType: contentType,
+	}, nil
+}
+
+func (openaiVoiceAdapter) decodeTranscription(body []byte, responseFormat string) ([]byte, *float64, error) {
+	var r struct {
+		Text     *string  `json:"text"`
+		Duration *float64 `json:"duration"`
+		Language string   `json:"language"`
+		Segments []struct {
+			Text string `json:"text"`
+		} `json:"segments"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, nil, errors.New("invalid transcription response")
+	}
+	if len(r.Error) > 0 && string(r.Error) != "null" {
+		return nil, nil, errors.New("upstream transcription failed")
+	}
+	if r.Text == nil {
+		return nil, nil, errors.New("invalid transcription response")
+	}
+	var duration *float64
+	if r.Duration != nil && !math.IsNaN(*r.Duration) && !math.IsInf(*r.Duration, 0) && *r.Duration >= 0 {
+		d := *r.Duration
+		duration = &d
+	}
+	segs := make([]string, 0, len(r.Segments))
+	for _, s := range r.Segments {
+		segs = append(segs, s.Text)
+	}
+	return normalizeTranscript(*r.Text, r.Language, duration, segs, responseFormat)
 }
 
 // elevenVoiceIDRe is deliberately strict: the id is interpolated into an

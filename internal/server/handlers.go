@@ -42,6 +42,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			model.ImagePrices = meta.ImagePrices
 			if len(meta.Operations) > 0 {
 				model.Operations = meta.Operations
+				for _, op := range meta.Operations {
+					if op == "systemone" {
+						model.Type = "systemone"
+						break
+					}
+				}
 			}
 			if meta.PricingImage != nil {
 				// OpenRouter-style per-image price is a decimal string in USD.

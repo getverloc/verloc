@@ -67,6 +67,8 @@ func modelKind(raw string) string {
 		return "images"
 	case "embedding", "embeddings", "text->embedding", "text embeddings", "text embedding":
 		return "embeddings"
+	case "systemone", "system-one", "system_one":
+		return "systemone"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -84,6 +86,8 @@ func operationsForKind(kind string) []string {
 		return []string{"speech"}
 	case "transcription":
 		return []string{"transcription"}
+	case "systemone":
+		return []string{"systemone"}
 	}
 	return nil
 }
@@ -194,10 +198,12 @@ func hintKind(m map[string]json.RawMessage) string {
 	}
 	var endpoints []string
 	if json.Unmarshal(m["endpoints"], &endpoints) == nil || json.Unmarshal(m["supported_endpoints"], &endpoints) == nil || json.Unmarshal(m["supported_generation_methods"], &endpoints) == nil {
-		hasChat, hasEmbed, hasImage := false, false, false
+		hasChat, hasEmbed, hasImage, hasSystemOne := false, false, false, false
 		for _, ep := range endpoints {
 			el := strings.ToLower(ep)
 			switch {
+			case strings.Contains(el, "systemone"):
+				hasSystemOne = true
 			case strings.Contains(el, "chat") || strings.Contains(el, "generatecontent") || strings.Contains(el, "messages") || strings.Contains(el, "responses"):
 				hasChat = true
 			case strings.Contains(el, "embed"):
@@ -206,13 +212,16 @@ func hintKind(m map[string]json.RawMessage) string {
 				hasImage = true
 			}
 		}
-		if hasEmbed && !hasChat && !hasImage {
+		if hasSystemOne && !hasChat && !hasEmbed && !hasImage {
+			return "systemone"
+		}
+		if hasEmbed && !hasChat && !hasImage && !hasSystemOne {
 			return "embeddings"
 		}
-		if hasImage && !hasChat && !hasEmbed {
+		if hasImage && !hasChat && !hasEmbed && !hasSystemOne {
 			return "images"
 		}
-		if hasChat && !hasEmbed && !hasImage {
+		if hasChat && !hasEmbed && !hasImage && !hasSystemOne {
 			return "chat"
 		}
 	}
@@ -299,6 +308,7 @@ type catalogIndex struct {
 	byProvider map[string]map[string]*catalogEntry
 	provTails  map[string]map[string][]*catalogEntry
 	byAPIHost  map[string]string
+	providers  []modelsDevProvider
 }
 
 func indexCatalog(list []catalogEntry) catalogIndex {
@@ -1103,17 +1113,18 @@ func fetchOpenRouter(ctx context.Context, endpoint string) ([]catalogEntry, erro
 // Accept api.json's provider map, catalog.json's providers/models wrapper,
 // and models.json's canonical model map. Bad individual rows are isolated.
 func decodeModelsDev(body []byte) ([]catalogEntry, error) {
-	entries, _, err := decodeModelsDevFull(body)
+	entries, _, _, err := decodeModelsDevFull(body)
 	return entries, err
 }
 
-func decodeModelsDevFull(body []byte) ([]catalogEntry, map[string]string, error) {
+func decodeModelsDevFull(body []byte) ([]catalogEntry, map[string]string, []modelsDevProvider, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var out []catalogEntry
 	apiHosts := map[string]string{}
+	var provList []modelsDevProvider
 	// The same model legitimately appears under several providers (and the
 	// canonical map) with possibly disagreeing fields: those duplicates are
 	// the INPUT to consensusHints, which drops fields the sources disagree
@@ -1155,7 +1166,8 @@ func decodeModelsDevFull(body []byte) ([]catalogEntry, map[string]string, error)
 			if provID == "" {
 				provID = normHintID(id)
 			}
-			if apiURL := strings.TrimSpace(strField(provider, "api")); apiURL != "" {
+			apiURL := strings.TrimSpace(strField(provider, "api"))
+			if apiURL != "" {
 				if u, err := url.Parse(apiURL); err == nil && u.Hostname() != "" {
 					host := strings.ToLower(u.Hostname())
 					if _, exists := apiHosts[host]; !exists {
@@ -1163,6 +1175,20 @@ func decodeModelsDevFull(body []byte) ([]catalogEntry, map[string]string, error)
 					}
 				}
 			}
+			provName := strings.TrimSpace(strField(provider, "name"))
+			if provName == "" {
+				provName = provID
+			}
+			var envVars []string
+			_ = json.Unmarshal(provider["env"], &envVars)
+			provList = append(provList, modelsDevProvider{
+				ID:         provID,
+				Name:       provName,
+				API:        apiURL,
+				Doc:        strings.TrimSpace(strField(provider, "doc")),
+				Env:        envVars,
+				ModelCount: len(models),
+			})
 			appendModels(provID, models)
 		} else if provider["limit"] != nil || provider["cost"] != nil || provider["description"] != nil || provider["modalities"] != nil {
 			if e, ok := decodeCatalogEntry(raw, id, "models.dev"); ok {
@@ -1173,16 +1199,24 @@ func decodeModelsDevFull(body []byte) ([]catalogEntry, map[string]string, error)
 	if canonical := objectField(root, "models"); canonical != nil {
 		appendModels("", canonical)
 	}
-	return out, apiHosts, nil
+	sort.Slice(provList, func(i, j int) bool {
+		ni, nj := strings.ToLower(provList[i].Name), strings.ToLower(provList[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return provList[i].ID < provList[j].ID
+	})
+	return out, apiHosts, provList, nil
 }
 
 func indexModelsDev(body []byte) (catalogIndex, error) {
-	entries, apiHosts, err := decodeModelsDevFull(body)
+	entries, apiHosts, provList, err := decodeModelsDevFull(body)
 	if err != nil {
 		return catalogIndex{}, err
 	}
 	idx := indexCatalog(entries)
 	idx.byAPIHost = apiHosts
+	idx.providers = provList
 	return idx, nil
 }
 
@@ -1630,6 +1664,7 @@ type hintResolver struct {
 	// fetching marks sources with a refresh already in flight, so N
 	// concurrent callers cannot each launch their own multi-MB fetch.
 	fetching map[string]bool
+	mdWait   chan struct{}
 }
 
 func newHintResolver() *hintResolver {

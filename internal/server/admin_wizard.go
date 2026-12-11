@@ -314,7 +314,7 @@ func (s *Server) handleAdminDiscover(w http.ResponseWriter, r *http.Request) {
 			if models[i].Hint == nil {
 				models[i].Hint = &modelHint{}
 			}
-			models[i].Hint.Type, models[i].Hint.Operations = "systemone", nil
+			models[i].Hint.Type, models[i].Hint.Operations = "systemone", []string{"systemone"}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "count": len(models)})
@@ -436,9 +436,9 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	}
 	operation := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch operation {
-	case "chat", "embeddings", "images", "speech", "transcription":
+	case "chat", "embeddings", "images", "speech", "transcription", "systemone":
 	default:
-		writeErr(w, http.StatusBadRequest, "select a supported test operation: chat, embeddings, images, speech, or transcription")
+		writeErr(w, http.StatusBadRequest, "select a supported test operation: chat, systemone, embeddings, images, speech, or transcription")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
@@ -473,6 +473,8 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoint := "/chat/completions"
 	switch operation {
+	case "systemone":
+		endpoint = "/systemone"
 	case "embeddings":
 		endpoint = "/embeddings"
 	case "images":
@@ -508,7 +510,7 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	targetURL, model, cloudflareEnvelope, err := inferenceTarget(conn.baseURL, conn.apiFormat, upstream, endpoint)
+	targetURL, model, cloudflareEnvelope, err := inferenceTargetForModel(conn.baseURL, conn.apiFormat, upstream, endpoint, operation == "systemone")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -626,7 +628,7 @@ func (s *Server) handleAdminTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	if operation != "chat" {
+	if operation != "chat" && operation != "systemone" {
 		usage, err := readMediaResponse(bytes.NewReader(body), operation)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{

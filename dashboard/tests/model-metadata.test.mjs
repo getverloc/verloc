@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  countStagedKeys,
+  describePricingStatus,
   emptyMeta,
   fillMetaGaps,
   fillModelDraftGaps,
@@ -10,6 +12,7 @@ import {
   metaFromMatch,
   parseAPIFormat,
   PROVIDER_PRESETS,
+  replaceModelIdPrefix,
   uniquePrefix,
 } from '../src/components/admin/shared.ts';
 
@@ -95,6 +98,7 @@ test('provider presets supply valid endpoints and protocol flags including voice
     ids.add(preset.id);
     assert.ok(preset.base_url.startsWith('https://') || preset.base_url.startsWith('http://'));
     assert.ok(['openai', 'systemone', 'fish', 'elevenlabs'].includes(preset.api_format));
+    assert.ok(['frontier', 'inference', 'gateway', 'voice', 'local'].includes(preset.category));
   }
   const ts = PROVIDER_PRESETS.find((p) => p.id === 'typesafe');
   assert.equal(ts?.api_format, 'systemone');
@@ -139,4 +143,18 @@ test('uniquePrefix reuses an existing provider prefix when adding more models to
   assert.equal(uniquePrefix('nvidia', providers, models), 'nv');
   assert.equal(uniquePrefix('novita', providers, models), 'no');
   assert.equal(uniquePrefix('newprov', providers, models), 'ne');
+});
+
+test('replaceModelIdPrefix, countStagedKeys, and describePricingStatus preserve Verloc invariants', () => {
+  assert.equal(replaceModelIdPrefix('oa/gpt-4o', 'gpt-4o', 'prod'), 'prod/gpt-4o');
+  assert.equal(replaceModelIdPrefix('nv/org/model-v1', 'org/model-v1', '/fast/'), 'fast/org/model-v1');
+  assert.equal(replaceModelIdPrefix('', 'org/model-v1', 'acme'), 'acme/org/model-v1');
+
+  assert.deepEqual(countStagedKeys(''), { total: 0, withAccount: 0 });
+  assert.deepEqual(countStagedKeys('sk-123\n\nacc_abc:token_xyz\nsk-456'), { total: 3, withAccount: 1 });
+
+  assert.equal(describePricingStatus({}).tone, 'unknown');
+  assert.equal(describePricingStatus({ pi: '0', po: '0' }).tone, 'free');
+  assert.equal(describePricingStatus({ pi: '0.5', po: '1.5' }).tone, 'priced');
+  assert.equal(describePricingStatus({ imagePrices: { unsupported_conditions: true } }).tone, 'warning');
 });

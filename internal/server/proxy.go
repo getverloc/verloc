@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -263,6 +264,7 @@ type Server struct {
 	alerts         *AlertEngine
 	ticker         *Ticker
 	hints          *hintResolver
+	logos          *logoCache
 	reasonCache    *reasoningCache
 	control        *ControlStore
 	security       *Security
@@ -386,21 +388,80 @@ func isCloudflareClef(baseURL, upstream string) bool {
 // voiceFormat reports whether a provider speaks a voice API. Voice providers
 // are only valid on the audio endpoints: their request shapes are not
 // OpenAI chat, so a chat request routed there must fail before any attempt.
+// voiceFormat reports whether a provider speaks a dedicated voice-only API.
+// Dedicated voice providers are only valid on audio endpoints.
 func voiceFormat(apiFormat string) bool { return apiFormat == "fish" || apiFormat == "elevenlabs" }
+
+// supportsVoiceFormat reports whether a provider can serve /audio/speech and
+// /audio/transcriptions. Both standard OpenAI-compatible multi-endpoint
+// providers and dedicated voice providers (fish, elevenlabs) support audio.
+func supportsVoiceFormat(apiFormat string) bool {
+	return apiFormat == "" || apiFormat == "openai" || voiceFormat(apiFormat)
+}
+
+func normalizedVoiceFormat(apiFormat string) string {
+	if apiFormat == "" {
+		return "openai"
+	}
+	return apiFormat
+}
 
 // voiceEndpoint reports whether an inference endpoint is a voice operation.
 func voiceEndpoint(endpoint string) bool {
 	return endpoint == "/audio/speech" || endpoint == "/audio/transcriptions"
 }
 
+func modelHasSystemOneOp(cfg *Config, modelID string) bool {
+	if cfg == nil || modelID == "" {
+		return false
+	}
+	meta := cfg.ModelMeta[modelID]
+	return meta != nil && slices.Contains(meta.Operations, "systemone")
+}
+
+// isSystemOneTarget reports whether a model or route target uses the native
+// System One endpoint (/systemone or Cloudflare Clef /run/...). A standard
+// multi-endpoint provider can host System One models alongside chat, audio,
+// embeddings, and images by marking the model's operations with "systemone".
+func isSystemOneTarget(cfg *Config, target RouteTarget, modelID string) bool {
+	if cfg == nil {
+		return false
+	}
+	if p := cfg.Providers[target.Backend]; p != nil {
+		if p.APIFormat == "systemone" || isCloudflareClef(p.BaseURL, target.Upstream) {
+			return true
+		}
+	}
+	if modelID != "" {
+		return modelHasSystemOneOp(cfg, modelID)
+	}
+	tk := target.key()
+	for id, mapping := range cfg.ModelMap {
+		if primaryTarget(cfg, mapping).key() == tk && modelHasSystemOneOp(cfg, id) {
+			return true
+		}
+	}
+	return false
+}
+
 func inferenceTarget(baseURL, apiFormat, upstream, endpoint string) (url, model string, cloudflareEnvelope bool, err error) {
+	return inferenceTargetForModel(baseURL, apiFormat, upstream, endpoint, false)
+}
+
+func inferenceTargetForModel(baseURL, apiFormat, upstream, endpoint string, modelSystemOne bool) (url, model string, cloudflareEnvelope bool, err error) {
 	base := strings.TrimRight(baseURL, "/")
 	clef := isCloudflareClef(base, upstream)
-	native := apiFormat == "systemone" || clef
-	if (endpoint == "/systemone") != native {
+	native := apiFormat == "systemone" || clef || modelSystemOne
+	if voiceFormat(apiFormat) && !voiceEndpoint(endpoint) {
 		return "", "", false, errors.New("model does not support this inference endpoint")
 	}
-	if voiceFormat(apiFormat) && !voiceEndpoint(endpoint) || voiceEndpoint(endpoint) && !voiceFormat(apiFormat) {
+	if voiceEndpoint(endpoint) {
+		if !supportsVoiceFormat(apiFormat) || modelSystemOne {
+			return "", "", false, errors.New("model does not support this inference endpoint")
+		}
+		return base + endpoint, upstream, false, nil
+	}
+	if (endpoint == "/systemone") != native {
 		return "", "", false, errors.New("model does not support this inference endpoint")
 	}
 	if clef {
@@ -877,20 +938,29 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 		fail(404, "model_unavailable", "unknown or disabled model")
 		return
 	}
-	if !modelSupportsOperation(rt.cfg, rec.Model, "chat") {
-		fail(404, "model_unavailable", "model does not support "+capabilityLabel(adapter))
-		return
+	requiredOp := "chat"
+	if endpoint == "/systemone" {
+		requiredOp = "systemone"
 	}
 	primary := primaryTarget(rt.cfg, mapped)
+	primarySystemOne := isSystemOneTarget(rt.cfg, primary, rec.Model)
 	if endpoint == "/systemone" && metadata.Stream {
 		fail(400, "invalid_request", "System One does not support streaming")
 		return
 	}
 	if b := rt.backends[primary.Backend]; b != nil {
-		if _, _, _, err := inferenceTarget(b.baseURL, b.apiFormat, primary.Upstream, endpoint); err != nil {
+		if _, _, _, err := inferenceTargetForModel(b.baseURL, b.apiFormat, primary.Upstream, endpoint, primarySystemOne); err != nil {
 			fail(400, "incompatible_endpoint", err.Error())
 			return
 		}
+	}
+	if !modelSupportsOperation(rt.cfg, rec.Model, requiredOp) {
+		msg := "model does not support " + capabilityLabel(adapter)
+		if requiredOp == "systemone" {
+			msg = "model does not support systemone"
+		}
+		fail(404, "model_unavailable", msg)
+		return
 	}
 	if s.security != nil {
 		reservation := tokenReservation(metadata, len(raw))
@@ -1185,7 +1255,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 			continue
 		}
 		target := cand.target
-		if !cand.isPrimary && !targetSupportsOperation(rt.cfg, target, "chat") {
+		if !cand.isPrimary && !targetSupportsOperation(rt.cfg, target, requiredOp) {
 			continue
 		}
 		b := rt.backends[target.Backend]
@@ -1195,7 +1265,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 		if p := rt.cfg.Providers[target.Backend]; p != nil && p.Disabled {
 			continue
 		}
-		upstreamURL, upstreamModel, cloudflareEnvelope, routeErr := inferenceTarget(b.baseURL, b.apiFormat, target.Upstream, endpoint)
+		candSystemOne := primarySystemOne
+		if !cand.isPrimary {
+			candSystemOne = isSystemOneTarget(rt.cfg, target, "")
+		}
+		upstreamURL, upstreamModel, cloudflareEnvelope, routeErr := inferenceTargetForModel(b.baseURL, b.apiFormat, target.Upstream, endpoint, candSystemOne)
 		if routeErr != nil {
 			continue // Never convert typed evaluation into chat during failover.
 		}

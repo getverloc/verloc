@@ -1,38 +1,91 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { clientKeyStatus } from '../client-key-state';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
-import { Ban, Check, Copy, KeyRound, Pencil, Plus, RefreshCw, RotateCw } from 'lucide-react';
+import { Ban, Check, Clock, Copy, KeyRound, Pencil, Plus, RefreshCw, RotateCw, Search, ShieldAlert, Terminal, X } from 'lucide-react';
+import { clientKeyStatus } from '../client-key-state';
 import {
-  createClientKey, editClientKey, fmtDateTime, listAdminModels, listClientKeys,
-  rotateClientKey, revokeClientKey,
-  type AdminModel, type ClientKey, type ClientKeyInput,
+  createClientKey,
+  editClientKey,
+  fmtDateTime,
+  fmtInt,
+  listAdminModels,
+  listClientKeys,
+  revokeClientKey,
+  rotateClientKey,
+  type AdminModel,
+  type ClientKey,
+  type ClientKeyInput,
 } from '../api';
+import { KpiCard } from '../components/charts/shared';
+import { ModelLogo } from '../components/EntityLogo';
 import {
-  AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
-  AlertDialogHeader, AlertDialogTitle,
+  AlertDialog,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
 } from '../components/ui/alert-dialog';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
+import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../components/ui/card';
 import { Checkbox } from '../components/ui/checkbox';
 import {
-  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
 } from '../components/ui/dialog';
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '../components/ui/empty';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '../components/ui/empty';
 import { Field, FieldDescription, FieldLabel, FieldLegend, FieldSet } from '../components/ui/field';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { Skeleton } from '../components/ui/skeleton';
-import {
-  Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle,
-} from '../components/ui/sheet';
 import { Switch } from '../components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip';
 
-const blank: ClientKeyInput = { name: '', allowed_models: ['*'], expires_at: 0, rpm: 0, tpm: 0, max_concurrent: 0 };
+const EXPIRING_SOON_MS = 7 * 86_400_000;
+const MAX_EXPIRY_TICK_MS = 30_000;
+
+type KeyStatusFilter = 'all' | 'active' | 'expiring' | 'inactive';
+
+const blank: ClientKeyInput = {
+  name: '',
+  allowed_models: ['*'],
+  expires_at: 0,
+  rpm: 0,
+  tpm: 0,
+  max_concurrent: 0,
+};
 
 const toLocalInput = (ts: number) =>
   new Date(ts - new Date(ts).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+
+function formatRemaining(ms: number): string {
+  if (ms <= 60_000) return '<1m';
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.ceil(hrs / 24)}d`;
+}
+
+function nextExpiryDelayMs(keys: ClientKey[], now: number): number | null {
+  let nextBoundary = Number.POSITIVE_INFINITY;
+  for (const key of keys) {
+    if (key.revoked_at || key.expires_at <= 0 || key.expires_at <= now) continue;
+    nextBoundary = Math.min(nextBoundary, key.expires_at);
+    const soonAt = key.expires_at - EXPIRING_SOON_MS;
+    if (soonAt > now) {
+      nextBoundary = Math.min(nextBoundary, soonAt);
+    }
+  }
+  if (!Number.isFinite(nextBoundary)) return null;
+  return Math.max(1000, Math.min(MAX_EXPIRY_TICK_MS, nextBoundary - now));
+}
 
 export default function ClientKeys() {
   const [now, setNow] = useState(Date.now);
@@ -49,9 +102,13 @@ export default function ClientKeys() {
   const [confirm, setConfirm] = useState<{ action: 'rotate' | 'revoke'; key: ClientKey } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<KeyStatusFilter>('all');
   // One-time secret: memory only, never written to browser storage.
   const [secret, setSecret] = useState('');
+  const [secretModelHint, setSecretModelHint] = useState('');
   const [copied, setCopied] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
   const [secretError, setSecretError] = useState('');
 
   const refresh = async () => {
@@ -70,15 +127,58 @@ export default function ClientKeys() {
   useEffect(() => {
     let active = true;
     listClientKeys()
-      .then((result) => { if (active) setKeys(result.keys || []); })
-      .catch((e) => { if (active) setLoadError(e instanceof Error ? e.message : 'Could not load API keys'); })
-      .finally(() => { if (active) setLoading(false); });
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+      .then((result) => {
+        if (!active) return;
+        setKeys(result.keys || []);
+        setNow(Date.now());
+      })
+      .catch((e) => {
+        if (active) setLoadError(e instanceof Error ? e.message : 'Could not load API keys');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
     listAdminModels()
       .then((m) => { if (active) setModels(m.models || []); })
       .catch((e) => { if (active) setLoadError(e instanceof Error ? e.message : 'Could not load model scopes'); });
-    return () => { active = false; clearInterval(timer); };
+    return () => { active = false; };
   }, []);
+
+  // Smart visibility-aware expiry scheduler: sleeps up to 30s (or wakes right at an
+  // imminent expiry boundary), pauses while hidden, and does zero work when no keys expire.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (document.visibilityState === 'hidden') return;
+      const delay = nextExpiryDelayMs(keys, Date.now());
+      if (delay === null) return;
+      timer = setTimeout(() => {
+        setNow(Date.now());
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setNow(Date.now());
+        schedule();
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [keys]);
 
   const openCreate = () => {
     setDraft({ ...blank, allowed_models: ['*'] });
@@ -101,6 +201,12 @@ export default function ClientKeys() {
     setHasExpiry(key.expires_at > 0);
     setExpiry(key.expires_at > 0 ? toLocalInput(key.expires_at) : '');
     setFormError('');
+  };
+
+  const pickModelHint = (allowedModels?: string[]): string => {
+    const explicit = (allowedModels || []).find((m) => m && m !== '*');
+    if (explicit) return explicit;
+    return models.find((m) => !m.disabled)?.id || models[0]?.id || 'gpt-4o-mini';
   };
 
   const submitDraft = async (event: FormEvent) => {
@@ -130,7 +236,9 @@ export default function ClientKeys() {
       } else {
         const response = await createClientKey(body);
         setSecret(response.key);
+        setSecretModelHint(pickModelHint(body.allowed_models));
         setCopied(false);
+        setCopiedCurl(false);
         setSecretError('');
         toast.success('API key created. Save the secret now — it is shown only once.');
       }
@@ -152,7 +260,9 @@ export default function ClientKeys() {
       if (confirm.action === 'rotate') {
         const result = await rotateClientKey(confirm.key.id);
         setSecret(result.key);
+        setSecretModelHint(pickModelHint(confirm.key.allowed_models));
         setCopied(false);
+        setCopiedCurl(false);
         setSecretError('');
         toast.success('API key rotated. Update your application now.');
       } else {
@@ -168,12 +278,36 @@ export default function ClientKeys() {
     }
   };
 
+  const curlQuickstart = useMemo(() => {
+    if (!secret) return '';
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const modelId = secretModelHint || models[0]?.id || 'gpt-4o-mini';
+    return [
+      `curl ${origin}/v1/chat/completions \\`,
+      `  -H "Authorization: Bearer ${secret}" \\`,
+      '  -H "Content-Type: application/json" \\',
+      `  -d '{"model":"${modelId}","messages":[{"role":"user","content":"Hello"}]}'`,
+    ].join('\n');
+  }, [secret, secretModelHint, models]);
+
   const copySecret = async () => {
     try {
       await navigator.clipboard.writeText(secret);
       setCopied(true);
+      toast.success('Client API key copied.');
     } catch {
       setSecretError('Clipboard unavailable. Select and copy the secret manually.');
+    }
+  };
+
+  const copyCurl = async () => {
+    try {
+      await navigator.clipboard.writeText(curlQuickstart);
+      setCopiedCurl(true);
+      toast.success('curl quickstart copied.');
+      setTimeout(() => setCopiedCurl(false), 1800);
+    } catch {
+      setSecretError('Clipboard unavailable. Select and copy the curl command manually.');
     }
   };
 
@@ -182,121 +316,356 @@ export default function ClientKeys() {
     ? [...models.map((m) => m.id), ...draft.allowed_models].filter((id, i, arr) => arr.indexOf(id) === i)
     : [];
 
-  const activeKeys = keys.filter((key) => clientKeyStatus(key, now) === 'Active');
-  const expiredKeys = keys.filter((key) => clientKeyStatus(key, now) === 'Expired');
-  const summary = [
-    { label: 'Credentials', value: keys.length, detail: 'Including retained history', accent: '' },
-    { label: 'Active', value: activeKeys.length, detail: `${expiredKeys.length} expired`, accent: 'text-primary' },
-    { label: 'Model restricted', value: activeKeys.filter((key) => key.allowed_models?.length && !key.allowed_models.includes('*')).length, detail: 'Among active credentials', accent: 'text-chart-2' },
-    { label: 'Revoked', value: keys.filter((key) => key.revoked_at).length, detail: 'Attribution retained', accent: 'text-muted-foreground' },
+  const stats = useMemo(() => {
+    let active = 0;
+    let expiringSoon = 0;
+    let expired = 0;
+    let revoked = 0;
+    let restricted = 0;
+    for (const key of keys) {
+      const status = clientKeyStatus(key, now);
+      if (status === 'Revoked') {
+        revoked += 1;
+      } else if (status === 'Expired') {
+        expired += 1;
+      } else {
+        active += 1;
+        if (key.expires_at > 0 && key.expires_at - now <= EXPIRING_SOON_MS) expiringSoon += 1;
+        if (key.allowed_models?.length && !key.allowed_models.includes('*')) restricted += 1;
+      }
+    }
+    return { total: keys.length, active, expiringSoon, expired, revoked, inactive: expired + revoked, restricted };
+  }, [keys, now]);
+
+  const filteredKeys = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return keys.filter((key) => {
+      const status = clientKeyStatus(key, now);
+      const expiringSoon = status === 'Active' && key.expires_at > 0 && key.expires_at - now <= EXPIRING_SOON_MS;
+
+      if (statusFilter === 'active' && status !== 'Active') return false;
+      if (statusFilter === 'expiring' && !expiringSoon) return false;
+      if (statusFilter === 'inactive' && status === 'Active') return false;
+
+      if (!needle) return true;
+      const hay = `${key.name} ${key.prefix} ${key.id} ${(key.allowed_models || []).join(' ')} ${status}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [keys, now, searchQuery, statusFilter]);
+
+  const statusTabs: { id: KeyStatusFilter; label: string; count: number }[] = [
+    { id: 'all', label: 'All', count: stats.total },
+    { id: 'active', label: 'Active', count: stats.active },
+    { id: 'expiring', label: 'Expiring', count: stats.expiringSoon },
+    { id: 'inactive', label: 'Revoked / Expired', count: stats.inactive },
   ];
 
+  const kpiReady = !loading && !loadError;
+
   return (
-    <div className="min-w-0 space-y-5">
-      <div className="grid grid-cols-2 border border-edge-700 bg-edge-900 lg:grid-cols-4">
-        {summary.map((item) => (
-          <div key={item.label} className="min-w-0 border-b border-r border-edge-700 px-5 py-5 last:border-r-0 lg:border-b-0">
-            <p className="text-[10px] tracking-[0.16em] text-muted-foreground uppercase">{item.label}</p>
-            <p className={`mt-3 text-3xl tracking-tight tabular-nums ${item.accent}`}>{loading || loadError ? '—' : item.value}</p>
-            <p className="mt-2 text-[10px] text-muted-foreground">{item.detail}</p>
-          </div>
-        ))}
+    <div className="min-w-0 space-y-6">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-5 lg:grid-cols-4 lg:gap-6">
+        <KpiCard
+          label="Active Keys"
+          value={kpiReady ? fmtInt(stats.active) : '—'}
+          accent="text-emerald-400"
+          badge={
+            kpiReady ? (
+              <span className="border border-border bg-edge-950 px-2 py-0.5 font-mono text-[10.5px] text-edge-300 tabular-nums">
+                {fmtInt(stats.total)} total
+              </span>
+            ) : undefined
+          }
+          sub="Authorized application credentials"
+        />
+
+        <KpiCard
+          label="Expiring ≤7d"
+          value={kpiReady ? fmtInt(stats.expiringSoon) : '—'}
+          accent={stats.expiringSoon > 0 ? 'text-amber-300' : 'text-foreground'}
+          badge={
+            kpiReady && stats.expiringSoon > 0 ? (
+              <span className="border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10.5px] text-amber-300">
+                Action soon
+              </span>
+            ) : undefined
+          }
+          sub={stats.expiringSoon > 0 ? 'Rotate before expiry window' : 'No imminent expirations'}
+        />
+
+        <KpiCard
+          label="Inactive / Revoked"
+          value={kpiReady ? fmtInt(stats.inactive) : '—'}
+          accent={stats.inactive > 0 ? 'text-edge-200' : 'text-edge-400'}
+          sub={
+            <span className="font-mono tabular-nums">
+              {kpiReady ? `${fmtInt(stats.revoked)} revoked · ${fmtInt(stats.expired)} expired` : 'Attribution retained'}
+            </span>
+          }
+        />
+
+        <KpiCard
+          label="Model-Scoped"
+          value={kpiReady ? fmtInt(stats.restricted) : '—'}
+          accent="text-cyber-blue"
+          sub="Active keys with explicit allowlists"
+        />
       </div>
+
       {loadError && (
-        <div className="flex flex-wrap items-center gap-3 border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm">
-          <p role="alert" className="flex-1 text-destructive">{loadError}</p>
+        <div className="flex flex-wrap items-center gap-3 border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">
+          <p role="alert" className="min-w-0 flex-1 break-words text-rose-300">{loadError}</p>
           <Button variant="outline" size="sm" onClick={() => { setLoading(true); void refresh(); }}>
             Retry
           </Button>
         </div>
       )}
 
-      <Card className="gap-0 overflow-hidden border-edge-700 bg-edge-900">
-        <CardHeader className="gap-4 border-b border-edge-700 py-5">
-          <CardTitle className="text-xs tracking-[0.12em] uppercase">01 / Credential registry</CardTitle>
-          <CardDescription>Application access only. Owner sessions and upstream provider secrets are managed separately.</CardDescription>
-          <CardAction className="self-center">
+      <Card className="min-w-0 gap-0 py-0">
+        <CardHeader className="border-b border-border py-4">
+          <CardTitle className="flex items-center gap-2">
+            <KeyRound className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            Client API keys
+          </CardTitle>
+          <CardDescription>
+            Application access credentials. Owner sessions and upstream provider credentials are managed separately.
+          </CardDescription>
+          <CardAction className="@md/card-header:self-center">
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => void refresh()}>
-                <RefreshCw />Refresh
+                <RefreshCw className="size-3.5" aria-hidden="true" />Refresh
               </Button>
               <Button size="sm" onClick={openCreate}>
-                <Plus />Create API key
+                <Plus className="size-3.5" aria-hidden="true" />Create API key
               </Button>
             </div>
           </CardAction>
         </CardHeader>
-        <CardContent className="px-0 py-0">
+
+        {/* Live search + status filter toolbar */}
+        {!loading && keys.length > 0 && (
+          <div className="flex flex-col gap-3 border-b border-border bg-edge-950/70 px-4 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-5">
+            <div
+              role="group"
+              aria-label="Filter keys by status"
+              className="flex flex-wrap items-center gap-0.5 border border-border bg-edge-950 p-0.5 sm:inline-flex"
+            >
+              {statusTabs.map((tab) => {
+                const active = statusFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setStatusFilter(tab.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-edge-800 text-foreground'
+                        : 'text-edge-400 hover:bg-edge-900 hover:text-edge-200'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className={`tabular-nums ${active ? 'text-primary' : 'text-edge-500'}`}>
+                      {fmtInt(tab.count)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-edge-400" aria-hidden="true" />
+              <Input
+                aria-label="Search client API keys"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search name, prefix, model…"
+                className="w-full border-border bg-edge-900 pr-8 pl-9 text-xs"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 text-edge-400 hover:text-foreground"
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <CardContent className="min-w-0 overflow-x-auto px-0">
           {loading && (
-            <div className="space-y-3 p-5">
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
+            <div className="space-y-3 p-4 sm:p-5">
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
             </div>
           )}
+
           {!loading && keys.length === 0 && !loadError && (
-            <Empty>
+            <Empty className="border-0 py-14">
               <EmptyHeader>
-                <EmptyTitle>No API keys yet</EmptyTitle>
-                <EmptyDescription>Create a scoped key for your first application.</EmptyDescription>
+                <EmptyMedia variant="icon"><KeyRound /></EmptyMedia>
+                <EmptyTitle>No client API keys yet</EmptyTitle>
+                <EmptyDescription>Create a scoped API key with rate limits and model allowlists for your first application.</EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
-                <Button size="sm" onClick={openCreate}><Plus />Create API key</Button>
+                <Button size="sm" onClick={openCreate}>
+                  <Plus className="size-3.5" aria-hidden="true" />Create API key
+                </Button>
               </EmptyContent>
             </Empty>
           )}
-          {!loading && keys.length > 0 && (
-            <Table className="min-w-[1060px]">
+
+          {!loading && keys.length > 0 && filteredKeys.length === 0 && (
+            <Empty className="border-0 py-14">
+              <EmptyHeader>
+                <EmptyMedia variant="icon"><KeyRound /></EmptyMedia>
+                <EmptyTitle>No matching API keys</EmptyTitle>
+                <EmptyDescription>Adjust the status tab or search term to see other client credentials.</EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => { setSearchQuery(''); setStatusFilter('all'); }}
+                >
+                  Reset filters
+                </Button>
+              </EmptyContent>
+            </Empty>
+          )}
+
+          {!loading && filteredKeys.length > 0 && (
+            <Table className="min-w-[1040px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="pl-5">Application / prefix</TableHead>
-                  <TableHead>Model access</TableHead>
-                  <TableHead>Admission policy</TableHead>
+                  <TableHead className="pl-5">Application &amp; prefix</TableHead>
+                  <TableHead>Model scope</TableHead>
+                  <TableHead>Admission limits</TableHead>
                   <TableHead>Lifecycle</TableHead>
-                  <TableHead>State</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead className="pr-5 text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {keys.map((key) => {
+                {filteredKeys.map((key) => {
                   const status = clientKeyStatus(key, now);
+                  const expiringSoon = status === 'Active' && key.expires_at > 0 && key.expires_at - now <= EXPIRING_SOON_MS;
+                  const isAllModels = key.allowed_models?.includes('*') || !key.allowed_models?.length;
+                  const visibleModels = isAllModels ? [] : key.allowed_models.slice(0, 3);
+                  const extraModels = isAllModels ? [] : key.allowed_models.slice(3);
+
+                  const badgeClass =
+                    status === 'Revoked'
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+                      : status === 'Expired'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        : expiringSoon
+                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400';
+
                   return (
-                    <TableRow key={key.id} className={key.revoked_at ? 'opacity-60' : 'hover:bg-edge-800/60'}>
-                      <TableCell className="py-5 pl-5 whitespace-normal">
+                    <TableRow key={key.id} className={key.revoked_at ? 'opacity-60' : undefined}>
+                      <TableCell className="py-3.5 pl-5 whitespace-normal">
                         <div className="flex min-w-0 items-center gap-3">
-                          <span className="flex size-9 shrink-0 items-center justify-center border border-edge-700 bg-edge-950 text-primary"><KeyRound className="size-4" /></span>
-                          <div className="min-w-0 break-all">
-                            <div className="font-medium text-foreground">{key.name}</div>
-                            <div className="mt-1 text-[11px] text-muted-foreground">{key.prefix}…</div>
+                          <span className="flex size-8 shrink-0 items-center justify-center border border-border bg-edge-950 text-primary">
+                            <KeyRound className="size-3.5" aria-hidden="true" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-foreground">{key.name}</div>
+                            <code className="mt-0.5 inline-block border border-border bg-edge-950 px-1.5 py-0.5 font-mono text-[11px] text-edge-400">
+                              {key.prefix}…
+                            </code>
                           </div>
                         </div>
                       </TableCell>
-                      <TableCell className="max-w-56 whitespace-normal">
-                        <div className="text-xs leading-relaxed break-all text-muted-foreground">
-                          {key.allowed_models?.includes('*') || !key.allowed_models?.length ? <Badge variant="outline">All models (*)</Badge> : key.allowed_models.join(', ')}
-                        </div>
+
+                      <TableCell className="max-w-64 whitespace-normal">
+                        {isAllModels ? (
+                          <Badge variant="outline" className="font-mono text-[10.5px]">All models (*)</Badge>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {visibleModels.map((modelId) => (
+                              <Badge
+                                key={modelId}
+                                variant="secondary"
+                                className="max-w-44 truncate font-mono text-[10.5px]"
+                                title={modelId}
+                              >
+                                {modelId}
+                              </Badge>
+                            ))}
+                            {extraModels.length > 0 && (
+                              <Tooltip>
+                                <TooltipTrigger render={<span className="cursor-help" />}>
+                                  <Badge variant="outline" className="font-mono text-[10px]">
+                                    +{extraModels.length} more
+                                  </Badge>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-xs font-mono text-[11px]">
+                                  {extraModels.join(', ')}
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
+                          </div>
+                        )}
                       </TableCell>
-                      <TableCell className="text-[11px] whitespace-nowrap">
-                        <div><span className="text-muted-foreground">RPM</span> {key.rpm || 'unlimited'}</div>
-                        <div className="mt-1"><span className="text-muted-foreground">TPM</span> {key.tpm || 'unlimited'}</div>
-                        <div className="mt-1"><span className="text-muted-foreground">Concurrent</span> {key.max_concurrent || 'unlimited'}</div>
-                      </TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">
-                        <div>{fmtDateTime(key.created_at)}</div>
-                        <div className="text-muted-foreground">
-                          {key.expires_at > 0 ? `Expires ${fmtDateTime(key.expires_at)}` : 'Never expires'}
-                        </div>
-                      </TableCell>
+
                       <TableCell>
-                        <Badge variant={status === 'Revoked' ? 'destructive' : 'outline'} className={status === 'Expired' ? 'border-chart-4/40 text-chart-4' : status === 'Active' ? 'border-primary/40 text-primary' : ''}>
-                          {status}
+                        <div className="flex flex-col gap-1 font-mono text-[11px] tabular-nums">
+                          <div className="flex items-center gap-2">
+                            <span className="w-10 text-[10px] text-edge-500">RPM</span>
+                            <span className={key.rpm ? 'text-foreground' : 'text-edge-500'}>
+                              {key.rpm ? fmtInt(key.rpm) : 'Unlimited'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="w-10 text-[10px] text-edge-500">TPM</span>
+                            <span className={key.tpm ? 'text-foreground' : 'text-edge-500'}>
+                              {key.tpm ? fmtInt(key.tpm) : 'Unlimited'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="w-10 text-[10px] text-edge-500">Conc.</span>
+                            <span className={key.max_concurrent ? 'text-foreground' : 'text-edge-500'}>
+                              {key.max_concurrent ? fmtInt(key.max_concurrent) : 'Unlimited'}
+                            </span>
+                          </div>
+                        </div>
+                      </TableCell>
+
+                      <TableCell>
+                        <div className="font-mono text-[11px] tabular-nums text-edge-200">
+                          {fmtDateTime(key.created_at)}
+                        </div>
+                        <div className={`mt-1 text-[11px] ${expiringSoon ? 'text-amber-300' : 'text-edge-400'}`}>
+                          {key.expires_at > 0 ? (
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              {expiringSoon && <Clock className="size-3 shrink-0" aria-hidden="true" />}
+                              Expires {fmtDateTime(key.expires_at)}
+                            </span>
+                          ) : (
+                            'Never expires'
+                          )}
+                        </div>
+                      </TableCell>
+
+                      <TableCell>
+                        <Badge variant="outline" className={badgeClass}>
+                          {expiringSoon ? `Expiring in ${formatRemaining(key.expires_at - now)}` : status}
                         </Badge>
                       </TableCell>
+
                       <TableCell className="pr-5 text-right">
-                        {!key.revoked_at && (
-                          <div className="flex justify-end gap-2">
+                        {!key.revoked_at ? (
+                          <div className="flex justify-end gap-1.5">
                             <Button variant="outline" size="sm" disabled={busy} onClick={() => openEdit(key)}>
-                              <Pencil />Edit
+                              <Pencil className="size-3.5" aria-hidden="true" />Edit
                             </Button>
                             <Button
                               variant="outline"
@@ -304,7 +673,7 @@ export default function ClientKeys() {
                               disabled={busy}
                               onClick={() => { setConfirm({ action: 'rotate', key }); setConfirmError(''); }}
                             >
-                              <RotateCw />Rotate
+                              <RotateCw className="size-3.5" aria-hidden="true" />Rotate
                             </Button>
                             <Button
                               variant="destructive"
@@ -312,9 +681,11 @@ export default function ClientKeys() {
                               disabled={busy}
                               onClick={() => { setConfirm({ action: 'revoke', key }); setConfirmError(''); }}
                             >
-                              <Ban />Revoke
+                              <Ban className="size-3.5" aria-hidden="true" />Revoke
                             </Button>
                           </div>
+                        ) : (
+                          <span className="font-mono text-[11px] text-edge-500">Revoked</span>
                         )}
                       </TableCell>
                     </TableRow>
@@ -324,131 +695,171 @@ export default function ClientKeys() {
             </Table>
           )}
         </CardContent>
-        <div className="border-t border-edge-700 bg-edge-950/60 px-5 py-3 text-[10px] leading-relaxed text-muted-foreground">
-          Zero limits mean unlimited within gateway-wide bounds. Secrets cannot be retrieved after creation or rotation.
-        </div>
+
+        <CardFooter className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[11px] text-edge-400 sm:px-5">
+          <span>Zero limits mean unlimited within gateway-wide bounds. Secrets are displayed once upon creation or rotation and cannot be retrieved later.</span>
+          {!loading && keys.length > 0 && (
+            <span className="font-mono tabular-nums text-edge-500">
+              Showing {fmtInt(filteredKeys.length)} of {fmtInt(keys.length)}
+            </span>
+          )}
+        </CardFooter>
       </Card>
 
       <Sheet open={draft !== null} onOpenChange={(open) => { if (!open && !busy) setDraft(null); }}>
-        <SheetContent className="w-full overflow-y-auto border-edge-700 bg-edge-900 sm:max-w-xl">
-          <SheetHeader className="border-b border-edge-700 p-6">
-            <p className="text-[10px] tracking-[0.16em] text-primary uppercase">Access policy / {editing ? 'edit' : 'new credential'}</p>
-            <SheetTitle>{editing ? 'Edit API key policy' : 'Create client API key'}</SheetTitle>
+        <SheetContent className="w-full max-w-full overflow-y-auto sm:max-w-lg">
+          <SheetHeader className="px-4! py-4! pr-12! sm:px-6! sm:py-5! sm:pr-12!">
+            <span className="console-kicker text-primary">
+              {editing ? 'Edit access policy' : 'New client credential'}
+            </span>
+            <SheetTitle className="pr-0!">{editing ? 'Edit API key policy' : 'Create client API key'}</SheetTitle>
             <SheetDescription>
               {editing
-                ? 'Update scopes, limits and expiry. The secret itself never changes here.'
-                : 'The secret is revealed once after creation and never stored in the browser.'}
+                ? 'Update model scopes, rate limits, and expiry. The secret itself never changes here.'
+                : 'The generated secret is shown once after creation and never stored in the browser.'}
             </SheetDescription>
           </SheetHeader>
+
           {draft && (
-            <form className="space-y-6 px-6 pb-6" onSubmit={(e) => void submitDraft(e)}>
-              {formError && <p role="alert" className="text-sm text-destructive">{formError}</p>}
-              <p className="text-[10px] tracking-[0.14em] text-muted-foreground uppercase">01 / Application identity</p>
-              <Field>
-                <FieldLabel htmlFor="key-name">Application name</FieldLabel>
-                <Input
-                  id="key-name"
-                  value={draft.name}
-                  onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="my-app"
-                />
-              </Field>
-              <div className="flex items-center justify-between gap-3 border border-edge-700 bg-edge-950 p-4">
-                <div>
-                  <Label htmlFor="key-expiry-switch">Set expiry</Label>
-                  <p className="text-xs text-muted-foreground">Off means the key never expires.</p>
-                </div>
-                <Switch
-                  id="key-expiry-switch"
-                  checked={hasExpiry}
-                  onCheckedChange={(v) => {
-                    const on = v === true;
-                    setHasExpiry(on);
-                    if (on && !expiry) setExpiry(toLocalInput(Date.now() + 30 * 86400000));
-                  }}
-                />
-              </div>
-              {hasExpiry && (
-                <Field>
-                  <FieldLabel htmlFor="key-expiry">Expires at (local time)</FieldLabel>
-                  <Input
-                    id="key-expiry"
-                    type="datetime-local"
-                    value={expiry}
-                    onChange={(e) => setExpiry(e.target.value)}
-                  />
-                </Field>
-              )}
-              <FieldSet className="border-t border-edge-700 pt-5">
-                <FieldLegend className="text-xs tracking-[0.12em] uppercase">02 / Model access</FieldLegend>
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <Label htmlFor="key-all-models">All models</Label>
-                    <FieldDescription>Includes future models added later.</FieldDescription>
-                  </div>
-                  <Switch
-                    id="key-all-models"
-                    checked={allModels}
-                    onCheckedChange={(v) => {
-                      setDraft({ ...draft, allowed_models: v === true ? ['*'] : [] });
-                    }}
-                  />
-                </div>
-                {!allModels && (
-                  <div className="max-h-72 space-y-3 overflow-y-auto border border-edge-700 bg-edge-950 p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <FieldDescription>Select specific models to restrict access. Disabled models remain unavailable.</FieldDescription>
-                      <span className={draft.allowed_models.length > 0 ? 'text-[10px] text-primary' : 'text-[10px] text-muted-foreground'}>
-                        {draft.allowed_models.length} selected
-                      </span>
-                    </div>
-                    {draft.allowed_models.length === 0 && (
-                      <p className="text-xs text-chart-4">Nothing selected — pick at least one model, or switch All models back on.</p>
-                    )}
-                    {scopeIds.map((id) => (
-                      <Label key={id} className="flex min-w-0 cursor-pointer items-start gap-2 font-normal">
-                        <Checkbox
-                          className="shrink-0"
-                          checked={draft.allowed_models.includes(id)}
-                          onCheckedChange={(v) => setDraft({
-                            ...draft,
-                            allowed_models: v === true
-                              ? [...draft.allowed_models, id]
-                              : draft.allowed_models.filter((m) => m !== id),
-                          })}
-                        />
-                        <span className="min-w-0 break-all font-mono text-xs">{id}</span>
-                      </Label>
-                    ))}
-                    {scopeIds.length === 0 && (
-                      <p className="text-xs text-muted-foreground">No models known yet — the key will match no models until scopes are added.</p>
-                    )}
-                  </div>
+            <form className="flex min-w-0 flex-1 flex-col" onSubmit={(e) => void submitDraft(e)}>
+              <div className="min-w-0 flex-1 space-y-6 px-4 py-4 sm:px-6 sm:py-5">
+                {formError && (
+                  <p role="alert" className="border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs break-words text-rose-300">
+                    {formError}
+                  </p>
                 )}
-              </FieldSet>
-              <p className="border-t border-edge-700 pt-5 text-[10px] tracking-[0.14em] text-muted-foreground uppercase">03 / Admission limits</p>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                {(['rpm', 'tpm', 'max_concurrent'] as const).map((field) => (
-                  <Field key={field}>
-                    <FieldLabel htmlFor={`key-${field}`}>
-                      {field === 'rpm' ? 'Requests / minute' : field === 'tpm' ? 'Tokens / minute' : 'Concurrent requests'}
-                    </FieldLabel>
+
+                <section className="min-w-0 space-y-4">
+                  <h3 className="text-xs font-medium uppercase tracking-[0.06em] text-edge-300">Application identity</h3>
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor="key-name">Application name</FieldLabel>
                     <Input
-                      id={`key-${field}`}
-                      type="number"
-                      min={0}
-                      step={1}
-                      value={String(draft[field])}
-                      onChange={(e) => setDraft({ ...draft, [field]: Number(e.target.value) })}
+                      id="key-name"
+                      value={draft.name}
+                      onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                      placeholder="production-backend"
+                      className="w-full"
                     />
                   </Field>
-                ))}
+                  <div className="flex items-center justify-between gap-3 border border-border bg-edge-950 p-3.5">
+                    <div className="min-w-0">
+                      <Label htmlFor="key-expiry-switch">Set expiry</Label>
+                      <p className="mt-0.5 text-[11.5px] text-edge-400">Off means this credential never expires.</p>
+                    </div>
+                    <Switch
+                      id="key-expiry-switch"
+                      className="shrink-0"
+                      checked={hasExpiry}
+                      onCheckedChange={(v) => {
+                        const on = v === true;
+                        setHasExpiry(on);
+                        if (on && !expiry) setExpiry(toLocalInput(Date.now() + 30 * 86400000));
+                      }}
+                    />
+                  </div>
+                  {hasExpiry && (
+                    <Field className="min-w-0">
+                      <FieldLabel htmlFor="key-expiry">Expires at (local time)</FieldLabel>
+                      <Input
+                        id="key-expiry"
+                        type="datetime-local"
+                        value={expiry}
+                        onChange={(e) => setExpiry(e.target.value)}
+                        className="w-full font-mono text-xs"
+                      />
+                    </Field>
+                  )}
+                </section>
+
+                <FieldSet className="min-w-0 space-y-4 border-t border-border pt-5">
+                  <FieldLegend className="text-xs font-medium uppercase tracking-[0.06em] text-edge-300">Model access</FieldLegend>
+                  <div className="flex items-center justify-between gap-3 border border-border bg-edge-950 p-3.5">
+                    <div className="min-w-0">
+                      <Label htmlFor="key-all-models">Allow all models</Label>
+                      <FieldDescription>Includes future models configured on this gateway.</FieldDescription>
+                    </div>
+                    <Switch
+                      id="key-all-models"
+                      className="shrink-0"
+                      checked={allModels}
+                      onCheckedChange={(v) => {
+                        setDraft({ ...draft, allowed_models: v === true ? ['*'] : [] });
+                      }}
+                    />
+                  </div>
+                  {!allModels && (
+                    <div className="max-h-64 min-w-0 space-y-2.5 overflow-y-auto border border-border bg-edge-950 p-3 sm:max-h-72 sm:p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <FieldDescription>Select models this key may invoke. Disabled models remain blocked.</FieldDescription>
+                        <Badge variant={draft.allowed_models.length > 0 ? 'default' : 'outline'} className="shrink-0 font-mono tabular-nums">
+                          {draft.allowed_models.length} selected
+                        </Badge>
+                      </div>
+                      {draft.allowed_models.length === 0 && (
+                        <p className="text-xs text-amber-300">
+                          Select at least one model, or switch Allow all models back on.
+                        </p>
+                      )}
+                      <div className="space-y-1.5 pt-1">
+                        {scopeIds.map((id) => (
+                          <Label
+                            key={id}
+                            className="flex min-w-0 cursor-pointer items-center gap-2.5 px-2 py-1.5 font-normal hover:bg-edge-900"
+                          >
+                            <Checkbox
+                              className="shrink-0"
+                              checked={draft.allowed_models.includes(id)}
+                              onCheckedChange={(v) =>
+                                setDraft({
+                                  ...draft,
+                                  allowed_models:
+                                    v === true
+                                      ? [...draft.allowed_models, id]
+                                      : draft.allowed_models.filter((m) => m !== id),
+                                })
+                              }
+                            />
+                            <ModelLogo id={id} size="xs" />
+                            <span className="min-w-0 break-all font-mono text-xs text-edge-200">{id}</span>
+                          </Label>
+                        ))}
+                      </div>
+                      {scopeIds.length === 0 && (
+                        <p className="text-xs text-edge-400">
+                          No models configured yet — this key will match no models until scopes are added.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </FieldSet>
+
+                <section className="min-w-0 space-y-4 border-t border-border pt-5">
+                  <h3 className="text-xs font-medium uppercase tracking-[0.06em] text-edge-300">Admission limits</h3>
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+                    {(['rpm', 'tpm', 'max_concurrent'] as const).map((field) => (
+                      <Field key={field} className="min-w-0">
+                        <FieldLabel htmlFor={`key-${field}`}>
+                          {field === 'rpm' ? 'Requests / min' : field === 'tpm' ? 'Tokens / min' : 'Max concurrent'}
+                        </FieldLabel>
+                        <Input
+                          id={`key-${field}`}
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={String(draft[field])}
+                          onChange={(e) => setDraft({ ...draft, [field]: Number(e.target.value) })}
+                          className="w-full font-mono tabular-nums"
+                        />
+                      </Field>
+                    ))}
+                  </div>
+                  <FieldDescription>
+                    TPM is conservatively reserved before an upstream call and reconciled when token usage arrives. Zero means unlimited. Limits are not billing budgets.
+                  </FieldDescription>
+                </section>
               </div>
-              <FieldDescription>
-                TPM is conservatively reserved before an upstream request and reconciled when token
-                usage is known. Zero means unlimited. Limits are not billing budgets.
-              </FieldDescription>
-              <SheetFooter className="border-t border-edge-700 px-0 pt-5">
+
+              <SheetFooter className="flex-wrap px-4 sm:px-6">
                 <Button type="button" variant="outline" disabled={busy} onClick={() => setDraft(null)}>
                   Cancel
                 </Button>
@@ -469,11 +880,15 @@ export default function ClientKeys() {
             </AlertDialogTitle>
             <AlertDialogDescription>
               {confirm?.action === 'rotate'
-                ? 'Its current secret stops working immediately. The new secret is shown once.'
-                : 'This immediately blocks new requests and cannot be undone. History is retained.'}
+                ? 'Its current secret stops working immediately. A new secret will be revealed once.'
+                : 'This immediately blocks new requests and cannot be undone. Historical request attribution is retained.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {confirmError && <p role="alert" className="text-sm text-destructive">{confirmError}</p>}
+          {confirmError && (
+            <p role="alert" className="border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs break-words text-rose-300">
+              {confirmError}
+            </p>
+          )}
           <AlertDialogFooter>
             <Button variant="outline" disabled={confirmBusy} onClick={() => setConfirm(null)}>
               Cancel
@@ -490,25 +905,64 @@ export default function ClientKeys() {
       </AlertDialog>
 
       <Dialog open={secret !== ''}>
-        <DialogContent showCloseButton={false} className="gap-6 border-primary/50 bg-edge-900 sm:max-w-xl">
-          <DialogHeader>
-            <div className="mb-2 flex items-center gap-2 text-[10px] tracking-[0.16em] text-primary uppercase"><KeyRound className="size-4" />One-time secret / action required</div>
-            <DialogTitle className="text-xl">Save your API key now</DialogTitle>
+        <DialogContent
+          showCloseButton={false}
+          className="min-w-0 max-w-[calc(100vw-1rem)] gap-4 overflow-x-hidden border-primary/35 p-4 sm:max-w-xl sm:gap-5 sm:p-5"
+        >
+          <DialogHeader className="min-w-0">
+            <div className="mb-1 flex items-center gap-2 text-xs font-medium text-primary">
+              <ShieldAlert className="size-4 shrink-0" aria-hidden="true" />
+              One-time secret — action required
+            </div>
+            <DialogTitle className="pr-0! font-heading text-lg font-medium tracking-[0.01em]">
+              Save your API key now
+            </DialogTitle>
             <DialogDescription>
-              This secret is shown only once. Save it to your application secret manager.
-              It is never written to browser storage.
+              This secret is shown only once and is never persisted in browser storage. Copy it directly to your secret manager or test it immediately below.
             </DialogDescription>
           </DialogHeader>
-          <div className="border border-primary/30 bg-primary/5 p-5">
-            <p className="mb-3 text-[10px] tracking-[0.12em] text-primary uppercase">Copy to your secret manager</p>
-            <code className="block text-sm leading-relaxed break-all text-foreground select-all">{secret}</code>
+
+          <div className="min-w-0 max-w-full border border-primary/35 bg-edge-950 p-3.5 sm:p-4">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="font-mono text-[10.5px] font-medium uppercase tracking-[0.08em] text-primary">
+                Client bearer token
+              </p>
+              <Button type="button" variant="outline" size="sm" onClick={() => void copySecret()}>
+                {copied ? <Check className="size-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+                {copied ? 'Copied' : 'Copy secret'}
+              </Button>
+            </div>
+            <code className="block min-w-0 max-w-full overflow-x-auto font-mono text-xs leading-relaxed break-all text-foreground select-all sm:text-sm">
+              {secret}
+            </code>
           </div>
-          {secretError && <p role="alert" className="text-sm text-destructive">{secretError}</p>}
-          <DialogFooter>
+
+          {/* Ready-to-copy curl quickstart block */}
+          <div className="min-w-0 max-w-full overflow-hidden border border-border bg-edge-950">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-edge-900 px-3 py-2 sm:px-3.5">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-medium uppercase tracking-[0.08em] text-edge-300">
+                <Terminal className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                curl quickstart
+              </span>
+              <Button type="button" variant="outline" size="sm" onClick={() => void copyCurl()}>
+                {copiedCurl ? <Check className="size-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+                {copiedCurl ? 'Copied curl' : 'Copy curl'}
+              </Button>
+            </div>
+            <pre className="min-w-0 max-w-full overflow-x-auto p-3 font-mono text-[11px] leading-relaxed text-edge-200 select-all sm:p-3.5">
+              {curlQuickstart}
+            </pre>
+          </div>
+
+          {secretError && (
+            <p role="alert" className="text-xs break-words text-rose-300">{secretError}</p>
+          )}
+          <DialogFooter className="-mx-4 -mb-4 px-4 sm:-mx-5 sm:-mb-5 sm:px-5">
             <Button variant="outline" onClick={() => void copySecret()}>
-              {copied ? <Check /> : <Copy />}{copied ? 'Copied' : 'Copy secret'}
+              {copied ? <Check className="size-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+              {copied ? 'Secret copied' : 'Copy secret'}
             </Button>
-            <Button onClick={() => setSecret('')}>I saved it · close</Button>
+            <Button onClick={() => setSecret('')}>I saved it · Close</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

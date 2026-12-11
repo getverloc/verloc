@@ -1,16 +1,16 @@
-import type { AdminModel, ImagePricing, ModelHint } from '../../api';
+import type { AdminModel, ImagePricing, ModelHint, ModelsDevProvider } from '../../api';
 
 export type ProviderAPIFormat = 'openai' | 'systemone' | 'fish' | 'elevenlabs';
 
 export const API_FORMAT_LABELS: Record<ProviderAPIFormat, string> = {
-  openai: 'OpenAI-compatible',
-  systemone: 'System One (typed questions)',
+  openai: 'Standard · Multi-endpoint (OpenAI)',
+  systemone: 'System One only (dedicated)',
   fish: 'Fish Audio (native voice)',
   elevenlabs: 'ElevenLabs (native voice)',
 };
 
 export const API_FORMAT_BADGE_LABELS: Record<ProviderAPIFormat, string> = {
-  openai: 'OpenAI',
+  openai: 'Multi-endpoint',
   systemone: 'System One',
   fish: 'Fish Audio',
   elevenlabs: 'ElevenLabs',
@@ -57,12 +57,25 @@ export function formatModelKindLabel(kind?: string, style: 'short' | 'detail' = 
   }
 }
 
+export type ProviderPresetCategory = 'frontier' | 'inference' | 'gateway' | 'voice' | 'local';
+
+export const PROVIDER_PRESET_CATEGORIES: readonly { id: 'all' | ProviderPresetCategory; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'frontier', label: 'Frontier' },
+  { id: 'inference', label: 'Fast Inference' },
+  { id: 'gateway', label: 'Gateways' },
+  { id: 'voice', label: 'Voice' },
+  { id: 'local', label: 'Local / Custom' },
+];
+
 export type ProviderPreset = {
   id: string;
   label: string;
   name: string;
   base_url: string;
   api_format: ProviderAPIFormat;
+  category: ProviderPresetCategory;
+  tagline?: string;
   no_auth?: boolean;
   synthesize_cli_headers?: boolean;
   strip_reasoning_content?: boolean;
@@ -72,32 +85,104 @@ export type ProviderPreset = {
 };
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
-  { id: 'google', label: 'Google Gemini', name: 'google', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'openai', label: 'OpenAI', name: 'openai', base_url: 'https://api.openai.com/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'deepseek', label: 'DeepSeek', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', api_format: 'openai', strip_reasoning_content: false },
-  { id: 'xai', label: 'xAI (Grok)', name: 'xai', base_url: 'https://api.x.ai/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'nvidia', label: 'NVIDIA NIM', name: 'nvidia', base_url: 'https://integrate.api.nvidia.com/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'openrouter', label: 'OpenRouter', name: 'openrouter', base_url: 'https://openrouter.ai/api/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'vercel', label: 'Vercel AI Gateway', name: 'vercel', base_url: 'https://ai-gateway.vercel.sh/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'groq', label: 'Groq', name: 'groq', base_url: 'https://api.groq.com/openai/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'cerebras', label: 'Cerebras', name: 'cerebras', base_url: 'https://api.cerebras.ai/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'mistral', label: 'Mistral', name: 'mistral', base_url: 'https://api.mistral.ai/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'cloudflare', label: 'Cloudflare Workers AI', name: 'cf', base_url: 'https://api.cloudflare.com/client/v4/accounts/%ACCOUNT%/ai/v1', api_format: 'openai', strip_reasoning_content: true, note: 'Paste credentials as account_id:api_key' },
-  { id: 'siliconflow', label: 'SiliconFlow', name: 'siliconflow', base_url: 'https://api.siliconflow.com/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'novita', label: 'Novita AI', name: 'novita', base_url: 'https://api.novita.ai/v3/openai', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'gmi', label: 'GMI Cloud', name: 'gmi', base_url: 'https://api.gmi-serving.com/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'together', label: 'Together AI', name: 'together', base_url: 'https://api.together.xyz/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'fireworks', label: 'Fireworks AI', name: 'fireworks', base_url: 'https://api.fireworks.ai/inference/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'hyperbolic', label: 'Hyperbolic', name: 'hyper', base_url: 'https://api.hyperbolic.xyz/v1', api_format: 'openai', strip_reasoning_content: false },
-  { id: 'wandb', label: 'W&B Inference', name: 'wandb', base_url: 'https://api.inference.wandb.ai/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'zenmux', label: 'ZenMux', name: 'zenmux', base_url: 'https://zenmux.ai/api/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'opencode', label: 'OpenCode Zen (keyless)', name: 'opencode', base_url: 'https://opencode.ai/zen/v1', api_format: 'openai', no_auth: true, synthesize_cli_headers: true, strip_reasoning_content: false },
-  { id: 'typesafe', label: 'TypeSafe (System One)', name: 'typesafe', base_url: 'https://api.typesafe.ai/v1', api_format: 'systemone', strip_reasoning_content: true },
-  { id: 'fish', label: 'Fish Audio', name: 'fish', base_url: 'https://api.fish.audio', api_format: 'fish', strip_reasoning_content: true },
-  { id: 'elevenlabs', label: 'ElevenLabs', name: 'elevenlabs', base_url: 'https://api.elevenlabs.io', api_format: 'elevenlabs', strip_reasoning_content: true },
-  { id: 'ollama-cloud', label: 'Ollama Cloud', name: 'ollama', base_url: 'https://ollama.com/v1', api_format: 'openai', strip_reasoning_content: true },
-  { id: 'ollama-local', label: 'Ollama (Local / LAN)', name: 'ollama', base_url: 'http://127.0.0.1:11434/v1', api_format: 'openai', no_auth: true, allow_private_upstreams: true, strip_reasoning_content: true },
+  { id: 'google', label: 'Google Gemini', name: 'google', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', api_format: 'openai', category: 'frontier', tagline: 'Gemini 2.5 Pro & Flash via OpenAI adapter', strip_reasoning_content: true },
+  { id: 'openai', label: 'OpenAI', name: 'openai', base_url: 'https://api.openai.com/v1', api_format: 'openai', category: 'frontier', tagline: 'GPT-5, o-series, embeddings & image models', strip_reasoning_content: true },
+  { id: 'deepseek', label: 'DeepSeek', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', api_format: 'openai', category: 'frontier', tagline: 'DeepSeek-V3 & R1 with reasoning preserved', strip_reasoning_content: false },
+  { id: 'xai', label: 'xAI (Grok)', name: 'xai', base_url: 'https://api.x.ai/v1', api_format: 'openai', category: 'frontier', tagline: 'Grok frontier chat & vision models', strip_reasoning_content: true },
+  { id: 'mistral', label: 'Mistral', name: 'mistral', base_url: 'https://api.mistral.ai/v1', api_format: 'openai', category: 'frontier', tagline: 'Mistral Large, Codestral & Pixtral', strip_reasoning_content: true },
+  { id: 'groq', label: 'Groq', name: 'groq', base_url: 'https://api.groq.com/openai/v1', api_format: 'openai', category: 'inference', tagline: 'Ultra-low-latency LPU inference', strip_reasoning_content: true },
+  { id: 'cerebras', label: 'Cerebras', name: 'cerebras', base_url: 'https://api.cerebras.ai/v1', api_format: 'openai', category: 'inference', tagline: 'Wafer-scale high-throughput tokens/sec', strip_reasoning_content: true },
+  { id: 'fireworks', label: 'Fireworks AI', name: 'fireworks', base_url: 'https://api.fireworks.ai/inference/v1', api_format: 'openai', category: 'inference', tagline: 'Production open-weights serving', strip_reasoning_content: true },
+  { id: 'together', label: 'Together AI', name: 'together', base_url: 'https://api.together.xyz/v1', api_format: 'openai', category: 'inference', tagline: 'Open-source chat, image & embeddings', strip_reasoning_content: true },
+  { id: 'nvidia', label: 'NVIDIA NIM', name: 'nvidia', base_url: 'https://integrate.api.nvidia.com/v1', api_format: 'openai', category: 'inference', tagline: 'NIM microservices & enterprise catalog', strip_reasoning_content: true },
+  { id: 'cloudflare', label: 'Cloudflare Workers AI', name: 'cf', base_url: 'https://api.cloudflare.com/client/v4/accounts/%ACCOUNT%/ai/v1', api_format: 'openai', category: 'inference', tagline: 'Edge inference across global PoPs', strip_reasoning_content: true, note: 'Paste credentials as account_id:api_key' },
+  { id: 'siliconflow', label: 'SiliconFlow', name: 'siliconflow', base_url: 'https://api.siliconflow.com/v1', api_format: 'openai', category: 'inference', tagline: 'High-speed multi-model inference', strip_reasoning_content: true },
+  { id: 'novita', label: 'Novita AI', name: 'novita', base_url: 'https://api.novita.ai/v3/openai', api_format: 'openai', category: 'inference', tagline: 'Serverless open-weights endpoints', strip_reasoning_content: true },
+  { id: 'gmi', label: 'GMI Cloud', name: 'gmi', base_url: 'https://api.gmi-serving.com/v1', api_format: 'openai', category: 'inference', tagline: 'Dedicated GPU inference cloud', strip_reasoning_content: true },
+  { id: 'hyperbolic', label: 'Hyperbolic', name: 'hyper', base_url: 'https://api.hyperbolic.xyz/v1', api_format: 'openai', category: 'inference', tagline: 'Open-model inference with reasoning', strip_reasoning_content: false },
+  { id: 'wandb', label: 'W&B Inference', name: 'wandb', base_url: 'https://api.inference.wandb.ai/v1', api_format: 'openai', category: 'inference', tagline: 'Weights & Biases hosted inference', strip_reasoning_content: true },
+  { id: 'openrouter', label: 'OpenRouter', name: 'openrouter', base_url: 'https://openrouter.ai/api/v1', api_format: 'openai', category: 'gateway', tagline: 'Unified aggregator across 200+ models', strip_reasoning_content: true },
+  { id: 'vercel', label: 'Vercel AI Gateway', name: 'vercel', base_url: 'https://ai-gateway.vercel.sh/v1', api_format: 'openai', category: 'gateway', tagline: 'Unified multi-provider gateway', strip_reasoning_content: true },
+  { id: 'zenmux', label: 'ZenMux', name: 'zenmux', base_url: 'https://zenmux.ai/api/v1', api_format: 'openai', category: 'gateway', tagline: 'Multi-provider routing endpoint', strip_reasoning_content: true },
+  { id: 'opencode', label: 'OpenCode Zen (keyless)', name: 'opencode', base_url: 'https://opencode.ai/zen/v1', api_format: 'openai', category: 'gateway', tagline: 'Keyless endpoint with CLI headers', no_auth: true, synthesize_cli_headers: true, strip_reasoning_content: false },
+  { id: 'typesafe', label: 'TypeSafe (System One)', name: 'typesafe', base_url: 'https://api.typesafe.ai/v1', api_format: 'systemone', category: 'gateway', tagline: 'Native System One typed questions API', strip_reasoning_content: true },
+  { id: 'fish', label: 'Fish Audio', name: 'fish', base_url: 'https://api.fish.audio', api_format: 'fish', category: 'voice', tagline: 'Native text-to-speech & speech-to-text', strip_reasoning_content: true },
+  { id: 'elevenlabs', label: 'ElevenLabs', name: 'elevenlabs', base_url: 'https://api.elevenlabs.io', api_format: 'elevenlabs', category: 'voice', tagline: 'Native voice synthesis & transcription', strip_reasoning_content: true },
+  { id: 'ollama-cloud', label: 'Ollama Cloud', name: 'ollama', base_url: 'https://ollama.com/v1', api_format: 'openai', category: 'local', tagline: 'Hosted Ollama OpenAI endpoint', strip_reasoning_content: true },
+  { id: 'ollama-local', label: 'Ollama (Local / LAN)', name: 'ollama', base_url: 'http://127.0.0.1:11434/v1', api_format: 'openai', category: 'local', tagline: 'Local loopback daemon, keyless', no_auth: true, allow_private_upstreams: true, strip_reasoning_content: true },
 ] as const;
+
+export type ResolvedModelsDevDefaults = {
+  name: string;
+  base_url: string;
+  api_format: ProviderAPIFormat;
+  no_auth: boolean;
+  synthesize_cli_headers: boolean;
+  strip_reasoning_content: boolean;
+  allow_private_upstreams: boolean;
+  note?: string;
+};
+
+// Known OpenAI-compatible endpoints & Verloc protocol flags for models.dev providers
+// whose catalog entry omits `api` or uses shell-style placeholders.
+const MODELS_DEV_OVERRIDES: Record<string, Partial<ResolvedModelsDevDefaults>> = {
+  openai: { base_url: 'https://api.openai.com/v1' },
+  anthropic: { base_url: 'https://api.anthropic.com/v1' },
+  google: { base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  deepseek: { base_url: 'https://api.deepseek.com/v1', strip_reasoning_content: false },
+  xai: { base_url: 'https://api.x.ai/v1' },
+  mistral: { base_url: 'https://api.mistral.ai/v1' },
+  groq: { base_url: 'https://api.groq.com/openai/v1' },
+  cerebras: { base_url: 'https://api.cerebras.ai/v1' },
+  togetherai: { name: 'together', base_url: 'https://api.together.xyz/v1' },
+  'fireworks-ai': { name: 'fireworks', base_url: 'https://api.fireworks.ai/inference/v1' },
+  nvidia: { base_url: 'https://integrate.api.nvidia.com/v1' },
+  'cloudflare-workers-ai': {
+    name: 'cf',
+    base_url: 'https://api.cloudflare.com/client/v4/accounts/%ACCOUNT%/ai/v1',
+    note: 'Paste credentials as account_id:api_key',
+  },
+  vercel: { base_url: 'https://ai-gateway.vercel.sh/v1' },
+  perplexity: { base_url: 'https://api.perplexity.ai' },
+  deepinfra: { base_url: 'https://api.deepinfra.com/v1/openai' },
+  'novita-ai': { name: 'novita', base_url: 'https://api.novita.ai/v3/openai' },
+  siliconflow: { base_url: 'https://api.siliconflow.com/v1' },
+  hyperbolic: { base_url: 'https://api.hyperbolic.xyz/v1', strip_reasoning_content: false },
+  openrouter: { base_url: 'https://openrouter.ai/api/v1' },
+  opencode: {
+    base_url: 'https://opencode.ai/zen/v1',
+    no_auth: true,
+    synthesize_cli_headers: true,
+    strip_reasoning_content: false,
+  },
+  'ollama-cloud': { name: 'ollama', base_url: 'https://ollama.com/v1' },
+  cohere: { base_url: 'https://api.cohere.ai/compatibility/v1' },
+  moonshotai: { base_url: 'https://api.moonshot.ai/v1' },
+  zhipuai: { base_url: 'https://api.z.ai/api/paas/v4' },
+  minimax: { base_url: 'https://api.minimax.io/v1' },
+  fish: { base_url: 'https://api.fish.audio', api_format: 'fish' },
+  elevenlabs: { base_url: 'https://api.elevenlabs.io', api_format: 'elevenlabs' },
+};
+
+export function resolveModelsDevProviderDefaults(item: ModelsDevProvider): ResolvedModelsDevDefaults {
+  const id = (item.id || '').trim().toLowerCase();
+  const override = MODELS_DEV_OVERRIDES[id];
+  const rawApi = (override?.base_url || item.api || '')
+    .trim()
+    .replace(/\$\{[A-Z0-9_]*ACCOUNT[A-Z0-9_]*\}/gi, '%ACCOUNT%')
+    .replace(/\/+$/, '');
+  const safeName = (override?.name || id).toLowerCase().replace(/[^a-z0-9._-]/g, '-').slice(0, 64);
+  return {
+    name: safeName,
+    base_url: rawApi,
+    api_format: override?.api_format || 'openai',
+    no_auth: !!override?.no_auth,
+    synthesize_cli_headers: !!override?.synthesize_cli_headers,
+    strip_reasoning_content: override?.strip_reasoning_content !== false,
+    allow_private_upstreams: !!override?.allow_private_upstreams,
+    note: override?.note,
+  };
+}
 
 export type WizMeta = {
   dn: string; description: string; owned_by: string; tags: string[];
@@ -159,6 +244,16 @@ export function uniquePrefix(providerName: string, providers: { name: string }[]
 export function suggestVerlocId(providerName: string, upstream: string, providers: { name: string }[] = [], models: { id: string }[] = []): string {
   const up = (upstream || '').replace(/^\/+/, '');
   return `${uniquePrefix(providerName, providers, models)}/${up}`;
+}
+
+export function replaceModelIdPrefix(currentId: string, upstream: string, newPrefix: string): string {
+  const cleanPrefix = newPrefix.trim().replace(/^\/+|\/+$/g, '');
+  const cleanUpstream = (upstream || '').replace(/^\/+/, '');
+  if (!cleanPrefix) return cleanUpstream;
+  const trimmed = currentId.trim();
+  const slash = trimmed.indexOf('/');
+  const suffix = slash > 0 ? trimmed.slice(slash + 1) : cleanUpstream;
+  return `${cleanPrefix}/${suffix || cleanUpstream}`;
 }
 
 export function findCatalogMatch(upstream: string, models: AdminModel[], backend: string): AdminModel | null {
@@ -293,6 +388,57 @@ export function parseKeyLine(line: string): { api_key: string; account_id?: stri
     }
   }
   return { api_key: line };
+}
+
+export function countStagedKeys(keysText: string): { total: number; withAccount: number } {
+  const lines = (keysText || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  let withAccount = 0;
+  for (const line of lines) {
+    if (parseKeyLine(line).account_id) withAccount++;
+  }
+  return { total: lines.length, withAccount };
+}
+
+export type PricingStatusInfo = {
+  tone: 'priced' | 'free' | 'unknown' | 'warning';
+  label: string;
+};
+
+export function describePricingStatus(fields: {
+  pi?: string;
+  po?: string;
+  pc?: string;
+  piImage?: string;
+  piChars?: string;
+  piSecond?: string;
+  imagePrices?: ImagePricing;
+}): PricingStatusInfo {
+  if (fields.imagePrices?.unsupported_conditions) {
+    return { tone: 'warning', label: 'Review conditions' };
+  }
+  const rawValues = [fields.pi, fields.po, fields.pc, fields.piImage, fields.piChars, fields.piSecond]
+    .map((v) => (v ?? '').trim())
+    .filter(Boolean);
+  const hasVariants = (fields.imagePrices?.variants?.length || 0) > 0;
+  const hasImageBreakdown = !!(
+    fields.imagePrices &&
+    ['text_input', 'image_input', 'text_output', 'image_output'].some(
+      (k) => fields.imagePrices?.[k as 'text_input'] !== undefined,
+    )
+  );
+  if (rawValues.length === 0 && !hasVariants && !hasImageBreakdown && !fields.imagePrices?.provider_cost) {
+    return { tone: 'unknown', label: 'Pricing unknown' };
+  }
+  const parsed = rawValues.map((v) => Number(v));
+  const anyPositive = parsed.some((n) => Number.isFinite(n) && n > 0);
+  const allZero = rawValues.length > 0 && parsed.every((n) => Number.isFinite(n) && n === 0);
+  if (allZero && !hasVariants && !hasImageBreakdown && !fields.imagePrices?.provider_cost) {
+    return { tone: 'free', label: 'Explicitly free ($0)' };
+  }
+  if (anyPositive || hasVariants || hasImageBreakdown || fields.imagePrices?.provider_cost) {
+    return { tone: 'priced', label: 'Priced' };
+  }
+  return { tone: 'unknown', label: 'Pricing unknown' };
 }
 
 // Scroll the main pane only, and only when the form is actually off screen.

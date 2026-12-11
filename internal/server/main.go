@@ -36,7 +36,7 @@ func NewServer(cfg *Config) (*Server, error) {
 	if cfg.Dashboard != nil && cfg.Dashboard.DBPath != "" && cfg.Dashboard.DBPath != ":memory:" {
 		setSpillTempDir(filepath.Dir(cfg.Dashboard.DBPath))
 	}
-	s := &Server{metrics: NewMetrics(), reasonCache: newReasoningCache(maxReasoningEntries), hints: newHintResolver(), restartCh: make(chan string, 1)}
+	s := &Server{metrics: NewMetrics(), reasonCache: newReasoningCache(maxReasoningEntries), hints: newHintResolver(), logos: newLogoCache(), restartCh: make(chan string, 1)}
 	s.rt.Store(newRuntimeState(cfg, backends))
 	s.updater = NewUpdater(s)
 	s.initGateway()
@@ -377,6 +377,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /dash/api/admin/discover", s.handleAdminDiscover)
 	mux.HandleFunc("POST /dash/api/admin/test", s.handleAdminTest)
 	mux.HandleFunc("POST /dash/api/admin/model-hints", s.handleAdminModelHints)
+	mux.HandleFunc("GET /dash/api/admin/catalog/providers", s.handleAdminCatalogProviders)
+	mux.HandleFunc("GET /dash/api/admin/logo", s.handleAdminLogo)
 	mux.HandleFunc("GET /dash/api/admin/settings", s.handleAdminSettings)
 	mux.HandleFunc("PUT /dash/api/admin/settings", s.handleAdminSettings)
 	mux.HandleFunc("GET /dash/api/admin/audit", s.handleAdminAudit)

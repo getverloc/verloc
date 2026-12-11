@@ -1,5 +1,8 @@
 // API client for the verloc embedded dashboard.
 
+import type { WindowRollup } from './window';
+import { type TimeRange } from './time-range';
+
 export interface MetricSet {
   requests: number;
   ok: number;
@@ -113,6 +116,17 @@ export interface KeyEvent {
   event: string;
   status: number;
   msg: string;
+}
+
+export interface ActiveInference {
+  id: number;
+  endpoint: string;
+  started_at: number;
+}
+
+export interface InFlightSnapshot {
+  revision: number;
+  active: ActiveInference[];
 }
 
 export interface Lifetime {
@@ -242,8 +256,6 @@ export interface DataRange {
 async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   return adminJSON<T>(url, { signal });
 }
-
-import { type TimeRange } from './time-range';
 
 export const getState = () => getJSON<State>('/dash/api/state');
 export const getSeriesSince = (sinceMs: number, limit = 500, signal?: AbortSignal, untilMs?: number | null) =>
@@ -436,7 +448,7 @@ export interface TestResult {
   ok: boolean;
   status: number;
   latency_ms: number;
-  kind?: 'chat' | 'images' | 'embeddings' | 'speech' | 'transcription';
+  kind?: 'chat' | 'systemone' | 'images' | 'embeddings' | 'speech' | 'transcription';
   reply?: string;
   error?: string;
   hint?: string;
@@ -457,7 +469,7 @@ export const discoverUpstreamModels = (body: ProbeConn) =>
   }, 60000);
 
 export const testUpstreamModel = (body: ProbeConn & {
-  upstream: string; max_tokens?: number; operation?: 'chat' | 'images' | 'embeddings' | 'speech' | 'transcription';
+  upstream: string; max_tokens?: number; operation?: 'chat' | 'systemone' | 'images' | 'embeddings' | 'speech' | 'transcription';
   confirm_image_spend?: boolean; confirm_audio_spend?: boolean; voice?: string;
 }) =>
   adminJSON<TestResult>('/dash/api/admin/test', {
@@ -468,6 +480,49 @@ export const lookupModelHints = (upstreams: string[], opts?: { provider?: string
   adminJSON<{ hints: Record<string, ModelHint> }>('/dash/api/admin/model-hints', {
     method: 'POST', body: JSON.stringify({ upstreams, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.base_url ? { base_url: opts.base_url } : {}) }),
   }, 60000);
+
+export interface ModelsDevProvider {
+  id: string;
+  name: string;
+  api?: string;
+  doc?: string;
+  env?: string[];
+  model_count: number;
+}
+
+let catalogProvidersCache: { at: number; providers: ModelsDevProvider[] } | null = null;
+let catalogProvidersInflight: Promise<ModelsDevProvider[]> | null = null;
+const CATALOG_PROVIDERS_TTL_MS = 5 * 60_000;
+
+export const listCatalogProviders = (force = false): Promise<ModelsDevProvider[]> => {
+  const now = Date.now();
+  if (!force && catalogProvidersCache && now - catalogProvidersCache.at < CATALOG_PROVIDERS_TTL_MS) {
+    return Promise.resolve(catalogProvidersCache.providers);
+  }
+  if (!force && catalogProvidersInflight) {
+    return catalogProvidersInflight;
+  }
+  const req = adminJSON<{ providers: ModelsDevProvider[]; count: number }>(
+    '/dash/api/admin/catalog/providers',
+    undefined,
+    20000,
+  )
+    .then((res) => {
+      const list = Array.isArray(res.providers) ? res.providers : [];
+      if (list.length > 0) {
+        catalogProvidersCache = { at: Date.now(), providers: list };
+      }
+      return list;
+    })
+    .finally(() => {
+      if (catalogProvidersInflight === req) catalogProvidersInflight = null;
+    });
+  catalogProvidersInflight = req;
+  return req;
+};
+
+export const entityLogoUrl = (kind: 'provider' | 'lab', slug: string): string =>
+  `/dash/api/admin/logo?kind=${kind}&id=${encodeURIComponent(slug)}`;
 
 export interface Session { authenticated: boolean; setup_required: boolean; csrf_token?: string }
 function rememberSession(session: Session) { csrfToken = session.csrf_token || ''; return session; }
@@ -549,6 +604,9 @@ export function connectLive(handlers: {
   onAlert?: (a: AlertEvent) => void;
   onKeyEvent?: (e: KeyEvent) => void;
   onInit?: (m: Record<string, unknown>) => void;
+  onInFlight?: (snap: InFlightSnapshot) => void;
+  onRequestStart?: (ev: { revision: number; request: ActiveInference }) => void;
+  onRequestComplete?: (ev: { revision: number; id: number }) => void;
   onClose?: () => void;
 }): () => void {
   const es = new EventSource('/dash/api/live');
@@ -577,7 +635,36 @@ export function connectLive(handlers: {
     } catch { /* ignore */ }
   });
   es.addEventListener('init', (e) => {
-    try { handlers.onInit?.(JSON.parse((e as MessageEvent).data)); } catch { /* ignore */ }
+    try {
+      const parsed = JSON.parse((e as MessageEvent).data) as Record<string, unknown>;
+      handlers.onInit?.(parsed);
+      const snap = parsed.in_flight as InFlightSnapshot | undefined;
+      if (snap && Array.isArray(snap.active)) {
+        handlers.onInFlight?.(snap);
+      }
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('in_flight', (e) => {
+    try {
+      const snap = JSON.parse((e as MessageEvent).data) as InFlightSnapshot;
+      if (snap && Array.isArray(snap.active)) handlers.onInFlight?.(snap);
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('request_start', (e) => {
+    try {
+      const ev = JSON.parse((e as MessageEvent).data) as { revision?: number; request?: ActiveInference };
+      if (typeof ev.revision === 'number' && ev.request) {
+        handlers.onRequestStart?.({ revision: ev.revision, request: ev.request });
+      }
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('request_complete', (e) => {
+    try {
+      const ev = JSON.parse((e as MessageEvent).data) as { revision?: number; id?: number };
+      if (typeof ev.revision === 'number' && typeof ev.id === 'number') {
+        handlers.onRequestComplete?.({ revision: ev.revision, id: ev.id });
+      }
+    } catch { /* ignore */ }
   });
   es.onerror = () => { handlers.onClose?.(); };
   return () => es.close();
@@ -610,6 +697,17 @@ export const fmtMs = (n?: number) => {
   if (!n || n <= 0) return '—';
   return n >= 1000 ? (n / 1000).toFixed(2) + 's' : n.toFixed(0) + 'ms';
 };
+export const fmtUptime = (sec?: number) => {
+  if (!sec || sec <= 0) return '—';
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ${mins % 60}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+};
+export const fmtPct = (v: number, digits = 1) => `${(Number.isFinite(v) ? v : 0).toFixed(digits)}%`;
 export const ratePerSec = (v: number, ms: number) => (ms > 0 ? ((v || 0) / ms) * 1000 : 0);
 export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString();
 export const fmtDateTime = (ts: number) => new Date(ts).toLocaleString();
@@ -625,17 +723,19 @@ export const pctOf = (part: number, total: number) => (total > 0 ? ((part || 0) 
 export const HIST_LABELS = ['<50', '<100', '<250', '<500', '<1s', '<2s', '<5s', '<10s', '<30s', '<60s', '>60s'];
 
 export const SEVERITY_COLOR: Record<string, string> = {
-  info: 'text-sky-400 border-sky-500/40',
-  warning: 'text-amber-400 border-amber-500/40',
-  critical: 'text-red-400 border-red-500/40',
+  info: 'text-sky-400 border-sky-500/35 bg-sky-500/10',
+  warning: 'text-amber-300 border-amber-500/35 bg-amber-500/10',
+  critical: 'text-rose-400 border-rose-500/35 bg-rose-500/10',
 };
 
 // Props shared by every dashboard tab.
 export interface TabProps {
   state: State | null;
   series: SeriesPoint[];
+  rollup?: WindowRollup;
   range: RangePreset;
   rangeAnchor: number;
   liveAlerts: AlertEvent[];
   liveKeyEvents: KeyEvent[];
+  inFlight?: ActiveInference[];
 }

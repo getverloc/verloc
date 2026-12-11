@@ -51,11 +51,11 @@ function CopyButton({ text }: { text: string }) {
 
 function CodeBlock({ code, label }: { code: string; label?: string }) {
   return (
-    <div className="border border-edge-700 bg-edge-950">
-      {label && <div className="border-b border-edge-700 px-4 py-2 text-[9px] tracking-[.18em] text-edge-500 uppercase">{label}</div>}
-      <div className="relative">
+    <div className="min-w-0 max-w-full overflow-hidden border border-border bg-edge-950">
+      {label && <div className="border-b border-border bg-edge-900 px-3.5 py-2 font-mono text-[10px] font-medium tracking-[0.12em] text-edge-400 uppercase sm:px-4">{label}</div>}
+      <div className="relative min-w-0">
         <CopyButton text={code} />
-        <pre className="overflow-x-auto p-4 pr-12 text-[11px] leading-[1.7] text-edge-200"><code>{code}</code></pre>
+        <pre className="max-w-full overflow-x-auto p-3.5 pr-12 font-mono text-[11.5px] leading-[1.7] text-edge-200 sm:p-4 sm:pr-12"><code>{code}</code></pre>
       </div>
     </div>
   );
@@ -65,61 +65,63 @@ function Section({ id, index, kicker, title, description, children }: {
   id: string; index: string; kicker: string; title: string; description?: string; children: ReactNode;
 }) {
   return (
-    <Card id={id} className="scroll-mt-6 gap-0 overflow-hidden border-edge-700 bg-edge-900 py-0 lg:grid lg:grid-cols-[240px_minmax(0,1fr)]">
-      <CardHeader className="flex flex-col items-start gap-3 border-b border-edge-700 bg-edge-950/40 p-6 lg:border-r lg:border-b-0">
-        <span className="text-[10px] tracking-[0.16em] text-primary uppercase">{index} / {kicker}</span>
+    <Card id={id} className="min-w-0 scroll-mt-6 gap-0 border-border bg-card py-0 lg:grid lg:grid-cols-[240px_minmax(0,1fr)]">
+      <CardHeader className="min-w-0 flex flex-col items-start gap-2.5 border-b border-border bg-edge-950 p-4 sm:p-6 lg:border-r lg:border-b-0">
+        <span className="font-mono text-[10px] font-medium tracking-[0.14em] text-primary uppercase">{index} / {kicker}</span>
         <CardTitle>{title}</CardTitle>
         {description && <CardDescription>{description}</CardDescription>}
       </CardHeader>
-      <CardContent className="min-w-0 space-y-5 p-6">{children}</CardContent>
+      <CardContent className="min-w-0 space-y-5 p-4 sm:p-6">{children}</CardContent>
     </Card>
   );
 }
 
 function Method({ method }: { method: 'GET' | 'POST' }) {
   const tone = method === 'GET' ? 'border-chart-2/40 bg-chart-2/10 text-chart-2' : 'border-primary/40 bg-primary/10 text-primary';
-  return <span className={`inline-block border px-2 py-0.5 text-[10px] font-medium tracking-[.12em] ${tone}`}>{method}</span>;
+  return <span className={`inline-block shrink-0 border px-2 py-0.5 font-mono text-[10px] font-medium tracking-[0.08em] ${tone}`}>{method}</span>;
 }
 
 function Endpoint({ method, path, alias }: { method: 'GET' | 'POST'; path: string; alias?: string }) {
   return (
-    <div className="flex flex-wrap items-center gap-3 border border-edge-700 bg-edge-950 px-4 py-3">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border border-border bg-edge-950 px-3.5 py-3 sm:px-4">
       <Method method={method} />
-      <code className="text-xs text-edge-100">{path}</code>
-      {alias && <span className="text-[10px] text-edge-500">alias <code className="text-edge-400">{alias}</code></span>}
+      <code className="min-w-0 text-xs break-all text-edge-100">{path}</code>
+      {alias && <span className="text-[10px] break-all text-edge-500">alias <code className="text-edge-400">{alias}</code></span>}
     </div>
   );
 }
 
 function Spec({ rows }: { rows: Array<[string, string, string]> }) {
   return (
-    <Table className="min-w-[560px]">
-      <TableHeader>
-        <TableRow>
-          <TableHead>Field</TableHead>
-          <TableHead>Type</TableHead>
-          <TableHead>Description</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {rows.map(([field, type, description]) => (
-          <TableRow key={field}>
-            <TableCell className="py-3 text-[11px] whitespace-nowrap text-primary"><code>{field}</code></TableCell>
-            <TableCell className="py-3 text-[11px] whitespace-nowrap text-edge-400">{type}</TableCell>
-            <TableCell className="py-3 text-[11px] whitespace-normal text-edge-300">{description}</TableCell>
+    <div className="min-w-0 max-w-full overflow-x-auto">
+      <Table className="min-w-[560px]">
+        <TableHeader>
+          <TableRow>
+            <TableHead>Field</TableHead>
+            <TableHead>Type</TableHead>
+            <TableHead>Description</TableHead>
           </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+        </TableHeader>
+        <TableBody>
+          {rows.map(([field, type, description]) => (
+            <TableRow key={field}>
+              <TableCell className="py-3 text-[11px] whitespace-nowrap text-primary"><code>{field}</code></TableCell>
+              <TableCell className="py-3 text-[11px] whitespace-nowrap text-edge-400">{type}</TableCell>
+              <TableCell className="py-3 text-[11px] whitespace-normal text-edge-300">{description}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
   );
 }
 
 function Prose({ children }: { children: ReactNode }) {
-  return <p className="text-[11px] leading-[1.9] text-edge-400">{children}</p>;
+  return <p className="min-w-0 text-[12.5px] leading-relaxed break-words text-muted-foreground">{children}</p>;
 }
 
 function Note({ children }: { children: ReactNode }) {
-  return <div className="border-l-2 border-primary/50 bg-primary/5 px-4 py-3 text-[11px] leading-relaxed text-edge-300">{children}</div>;
+  return <div className="min-w-0 border-l-2 border-primary/50 bg-primary/5 px-3.5 py-3 text-xs leading-relaxed break-words text-edge-200 sm:px-4">{children}</div>;
 }
 
 const QUICKSTART_CURL = `curl "$BASE_URL/chat/completions" \\
@@ -319,11 +321,11 @@ export default function Docs() {
   const base = `${location.origin}/v1`;
 
   return (
-    <div className="space-y-5">
-      <nav aria-label="Documentation sections" className="flex flex-wrap border border-edge-700 bg-edge-900">
+    <div className="min-w-0 space-y-6">
+      <nav aria-label="Documentation sections" className="frame-fade flex min-w-0 flex-wrap gap-1 border border-border bg-card p-2 sm:p-2.5">
         {SECTIONS.map(([index, label, id]) => (
-          <a key={id} href={`#${id}`} className="flex items-center gap-2 border-r border-edge-700 px-4 py-3 text-[10px] transition-colors hover:bg-edge-800 hover:text-primary">
-            <span className="text-primary">{index}</span><span className="text-muted-foreground">{label}</span>
+          <a key={id} href={`#${id}`} className="flex shrink-0 items-center gap-1.5 border border-transparent px-2.5 py-1.5 font-mono text-[11px] transition-colors hover:border-border hover:bg-edge-800 hover:text-foreground">
+            <span className="font-mono text-[10px] text-primary">{index}</span><span className="text-muted-foreground">{label}</span>
           </a>
         ))}
       </nav>
@@ -336,15 +338,16 @@ export default function Docs() {
           fallbacks, before any response bytes reach the caller.
         </Prose>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="border border-edge-700 bg-edge-950 p-4">
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
             <div className="text-[9px] tracking-widest text-edge-500 uppercase">Base URL</div>
-            <code className="mt-2 block text-xs break-all text-primary">{base}</code>
+            <CopyButton text={base} />
+            <code className="mt-2 block pr-8 text-xs break-all text-primary">{base}</code>
           </div>
-          <div className="border border-edge-700 bg-edge-950 p-4">
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
             <div className="text-[9px] tracking-widest text-edge-500 uppercase">Auth header</div>
             <code className="mt-2 block text-xs break-all text-edge-200">Authorization: Bearer &lt;key&gt;</code>
           </div>
-          <div className="border border-edge-700 bg-edge-950 p-4">
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
             <div className="text-[9px] tracking-widest text-edge-500 uppercase">Content type</div>
             <code className="mt-2 block text-xs break-all text-edge-200">application/json</code>
           </div>
@@ -387,6 +390,7 @@ export default function Docs() {
 
       <Section id="endpoints" index="03" kicker="Reference" title="Endpoints"
         description="All gateway routes. Every /v1 path also has an unprefixed alias (for example /chat/completions).">
+        <div className="min-w-0 max-w-full overflow-x-auto">
         <Table className="min-w-[640px]">
           <TableHeader>
             <TableRow>
@@ -422,6 +426,7 @@ export default function Docs() {
             ))}
           </TableBody>
         </Table>
+        </div>
         <Note>
           Inference request bodies default to an 8 MiB cap; every other route is capped at 2 MiB.
           Every response carries strict security headers, and non-dashboard responses are marked
@@ -492,6 +497,7 @@ export default function Docs() {
           400 naming the field rather than silently dropped, because a silently-ignored field returns
           a confident answer that is quietly wrong.
         </Note>
+        <div className="min-w-0 max-w-full overflow-x-auto">
         <Table className="min-w-[560px]">
           <TableHeader>
             <TableRow>
@@ -512,12 +518,13 @@ export default function Docs() {
             ] as Array<[string, string, string]>).map(([field, behaviour, reason]) => (
               <TableRow key={field}>
                 <TableCell className="py-3 font-mono text-[11px] whitespace-nowrap text-edge-100">{field}</TableCell>
-                <TableCell className="py-3 text-[11px] text-edge-300">{behaviour}</TableCell>
-                <TableCell className="py-3 text-[11px] text-edge-400">{reason}</TableCell>
+                <TableCell className="py-3 text-[11px] whitespace-nowrap text-edge-300">{behaviour}</TableCell>
+                <TableCell className="py-3 text-[11px] whitespace-normal text-edge-400">{reason}</TableCell>
               </TableRow>
             ))}
           </TableBody>
         </Table>
+        </div>
         <Prose>
           Usage is reported in the Responses vocabulary —
           <code className="mx-1 font-mono text-edge-200">input_tokens</code>,
@@ -671,17 +678,17 @@ export default function Docs() {
         <CodeBlock label="GET /v1/pricing" code={PRICING_RESPONSE} />
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div className="border border-edge-700 bg-edge-950 p-4">
-            <div className="flex items-center gap-2"><Method method="GET" /><code className="text-xs text-edge-100">/healthz</code></div>
-            <p className="mt-3 text-[11px] leading-relaxed text-edge-400">Public liveness. Returns 200 while serving and 503 with status "draining" during shutdown.</p>
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
+            <div className="flex min-w-0 flex-wrap items-center gap-2"><Method method="GET" /><code className="text-xs break-all text-edge-100">/healthz</code></div>
+            <p className="mt-3 text-[11px] leading-relaxed break-words text-edge-400">Public liveness. Returns 200 while serving and 503 with status "draining" during shutdown.</p>
           </div>
-          <div className="border border-edge-700 bg-edge-950 p-4">
-            <div className="flex items-center gap-2"><Method method="GET" /><code className="text-xs text-edge-100">/readyz</code></div>
-            <p className="mt-3 text-[11px] leading-relaxed text-edge-400">Owner session. Returns ready, available_models, and draining. 503 until an owner exists and a model is available.</p>
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
+            <div className="flex min-w-0 flex-wrap items-center gap-2"><Method method="GET" /><code className="text-xs break-all text-edge-100">/readyz</code></div>
+            <p className="mt-3 text-[11px] leading-relaxed break-words text-edge-400">Owner session. Returns ready, available_models, and draining. 503 until an owner exists and a model is available.</p>
           </div>
-          <div className="border border-edge-700 bg-edge-950 p-4">
-            <div className="flex items-center gap-2"><Method method="GET" /><code className="text-xs text-edge-100">/metrics</code></div>
-            <p className="mt-3 text-[11px] leading-relaxed text-edge-400">Owner session. JSON counter snapshot per model and provider, including key health. Not a Prometheus endpoint.</p>
+          <div className="relative min-w-0 border border-border bg-edge-950 p-4">
+            <div className="flex min-w-0 flex-wrap items-center gap-2"><Method method="GET" /><code className="text-xs break-all text-edge-100">/metrics</code></div>
+            <p className="mt-3 text-[11px] leading-relaxed break-words text-edge-400">Owner session. JSON counter snapshot per model and provider, including key health. Not a Prometheus endpoint.</p>
           </div>
         </div>
       </Section>
@@ -689,6 +696,7 @@ export default function Docs() {
       <Section id="errors" index="09" kicker="Reliability" title="Errors and status codes"
         description="Two error envelopes are used. Inference errors carry type gateway_error; middleware and routing errors carry type invalid_request.">
         <CodeBlock label="Error body shape" code={ERROR_BODY} />
+        <div className="min-w-0 max-w-full overflow-x-auto">
         <Table className="min-w-[720px]">
           <TableHeader>
             <TableRow>
@@ -729,6 +737,7 @@ export default function Docs() {
             ))}
           </TableBody>
         </Table>
+        </div>
         <Note>
           A 400 upstream error that mentions balance, quota, credit, rate limit, or payment is
           retried on the next key. Context-length and invalid-request 400s are returned immediately
@@ -757,6 +766,7 @@ export default function Docs() {
           ['Provider bulkhead', 'isolation', 'Optional per-provider max_in_flight cap (0–4096). Saturated providers fail over immediately to the next route instead of queuing.'],
           ['Client flush', 'safety', 'No status line or headers are sent to the client until an upstream success is confirmed or the retry budget is exhausted.'],
         ]} />
+        <div className="min-w-0 max-w-full overflow-x-auto">
         <Table className="min-w-[560px]">
           <TableHeader>
             <TableRow>
@@ -785,6 +795,7 @@ export default function Docs() {
             ))}
           </TableBody>
         </Table>
+        </div>
       </Section>
 
       <Section id="model-routing" index="11" kicker="Routing" title="Model routing & hedging"
@@ -918,9 +929,9 @@ export default function Docs() {
             ['Model discovery & catalog', 'Probe upstream /models, detect chat/image/embedding models, prefill limits and prices from live catalogs, and onboard transactionally.'],
             ['Metadata-only analytics & backups', 'Durable SQLite analytics (never prompts or completions), live alerting, and consistent server-side backups with checksum manifests.'],
           ] as Array<[string, string]>).map(([title, body]) => (
-            <div key={title} className="border border-edge-700 bg-edge-950 p-4">
+            <div key={title} className="min-w-0 border border-edge-700 bg-edge-950 p-4">
               <div className="text-[11px] text-edge-100">{title}</div>
-              <p className="mt-2 text-[11px] leading-relaxed text-edge-400">{body}</p>
+              <p className="mt-2 text-[11px] leading-relaxed break-words text-edge-400">{body}</p>
             </div>
           ))}
         </div>
@@ -937,8 +948,8 @@ export default function Docs() {
             'Analytics history is retained indefinitely with no automatic compaction or size cap.',
             'Native System One and OpenAI-format models are not interchangeable across endpoints; an incompatible call returns 400.',
           ] as string[]).map((item) => (
-            <li key={item} className="flex gap-3 border border-edge-700 bg-edge-950 p-4 text-[11px] leading-relaxed text-edge-300">
-              <span className="mt-1.5 size-1.5 shrink-0 bg-primary" aria-hidden="true" />{item}
+            <li key={item} className="flex min-w-0 gap-3 border border-edge-700 bg-edge-950 p-4 text-[11px] leading-relaxed break-words text-edge-300">
+              <span className="mt-2 h-px w-2.5 shrink-0 bg-primary" aria-hidden="true" /><span className="min-w-0">{item}</span>
             </li>
           ))}
         </ul>

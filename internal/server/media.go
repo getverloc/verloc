@@ -46,7 +46,22 @@ func mediaOperation(endpoint string) string {
 func modelSupportsOperation(cfg *Config, model, operation string) bool {
 	meta := cfg.ModelMeta[model]
 	if meta == nil || len(meta.Operations) == 0 {
-		return operation != "speech" && operation != "transcription"
+		if operation == "speech" || operation == "transcription" {
+			return false
+		}
+		if operation == "systemone" {
+			if cfg == nil {
+				return false
+			}
+			if mapped, ok := cfg.ModelMap[model]; ok {
+				primary := primaryTarget(cfg, mapped)
+				if p := cfg.Providers[primary.Backend]; p != nil {
+					return p.APIFormat == "systemone" || isCloudflareClef(p.BaseURL, primary.Upstream)
+				}
+			}
+			return false
+		}
+		return true
 	}
 	for _, op := range meta.Operations {
 		if op == operation {

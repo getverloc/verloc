@@ -1,12 +1,17 @@
-// Top-five model footprint: window request / known-cost / token values and
-// explicitly labeled process-session error / latency counters.
+// Multi-Metric Model Comparison Matrix (replaces distorted radar polygon).
+// Small-multiples horizontal bullet bars inside a sortable enterprise table:
+// preserves true linear magnitude and explicit polarity (lower latency & error
+// rate are better; higher cache hit % is better). Exported as `ModelRadar` for
+// seamless import compatibility.
 
-import { useMemo } from 'react';
-import { PolarAngleAxis, PolarGrid, Radar, RadarChart } from 'recharts';
-import { fmtInt, fmtMoney, fmtMs, fmtTokens } from '../../api';
-import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent } from '../ui/chart';
+import { useMemo, useState } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Download } from 'lucide-react';
+import { fmtInt, fmtMoney, fmtMs, fmtPct, fmtTokens } from '../../api';
+import { ModelLogo } from '../EntityLogo';
+import { Button } from '../ui/button';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table';
 import { ChartEmptyState, ChartSkeleton } from './shared';
-import { PALETTE, shortName } from './config';
+import { cacheHitRatio, costPer1MTokens, exportCsv, PALETTE, shortName } from './config';
 
 export interface ModelFootprint {
   name: string;
@@ -16,95 +21,344 @@ export interface ModelFootprint {
   latencyMs: number;
   tokens: number;
   images: number;
+  tokIn?: number;
+  tokOut?: number;
+  tokCache?: number;
+  unknownCost?: number;
 }
 
-const DIMS = [
-  { key: 'requests', label: 'Requests' },
-  { key: 'errors', label: 'Errors' },
-  { key: 'cost', label: 'Cost' },
-  { key: 'latency', label: 'Latency' },
-  { key: 'tokens', label: 'Tokens' },
-  { key: 'images', label: 'Known images' },
-] as const;
+type SortKey = 'name' | 'requests' | 'cost' | 'costPer1M' | 'latencyMs' | 'cacheHit' | 'errorRate';
+type SortDir = 'asc' | 'desc';
 
-export function ModelRadar({ models, loading }: { models: ModelFootprint[]; loading?: boolean }) {
-  const { axes, ranked } = useMemo(() => {
-    const ranked = [...models]
+interface EnrichedModel {
+  raw: ModelFootprint;
+  costPer1M: number | null;
+  cacheHit: number | null;
+  errorRate: number | null;
+}
+
+function latencyTone(ms: number): { bar: string; text: string } {
+  if (ms <= 0) return { bar: 'transparent', text: 'text-edge-500' };
+  if (ms < 1000) return { bar: '#34d399', text: 'text-emerald-400' };
+  if (ms < 3000) return { bar: '#fbbf24', text: 'text-amber-300' };
+  return { bar: '#fb7185', text: 'text-rose-400' };
+}
+
+function errorTone(pct: number): { bar: string; text: string } {
+  if (pct <= 0) return { bar: '#34d399', text: 'text-emerald-400' };
+  if (pct <= 5) return { bar: '#fbbf24', text: 'text-amber-300' };
+  return { bar: '#fb7185', text: 'text-rose-400' };
+}
+
+function MetricBar({ pct, color }: { pct: number; color: string }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  return (
+    <div className="mt-1.5 h-1.5 w-full overflow-hidden bg-edge-800">
+      <div
+        className="h-full transition-all duration-150"
+        style={{ width: `${clamped}%`, background: color }}
+      />
+    </div>
+  );
+}
+
+export function ModelRadar({
+  models,
+  loading,
+}: {
+  models: ModelFootprint[];
+  loading?: boolean;
+}) {
+  const [sortKey, setSortKey] = useState<SortKey>('requests');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'name' || key === 'latencyMs' || key === 'errorRate' ? 'asc' : 'desc');
+    }
+  };
+
+  const { sorted, peaks } = useMemo(() => {
+    const filtered: EnrichedModel[] = models
       .filter((m) => Boolean(m.name) && m.name !== '(unknown)')
-      .sort((a, b) => b.requests - a.requests)
-      .slice(0, 5);
-    const peak = {
-      requests: Math.max(...ranked.map((m) => m.requests), 1),
-      errors: Math.max(...ranked.map((m) => m.errors), 1),
-      cost: Math.max(...ranked.map((m) => m.cost), 1),
-      latency: Math.max(...ranked.map((m) => m.latencyMs), 1),
-       tokens: Math.max(...ranked.map((m) => m.tokens), 1),
-       images: Math.max(...ranked.map((m) => m.images), 1),
-    };
-    const axes = DIMS.map((d) => {
-      const row: Record<string, string | number> = { dim: d.label };
-      for (const m of ranked) {
-        const raw = d.key === 'latency' ? m.latencyMs : m[d.key];
-        row[m.name] = (raw / peak[d.key]) * 100;
-      }
-      return row;
-    });
-    return { axes, ranked };
-  }, [models]);
+      .map((m) => ({
+        raw: m,
+        costPer1M: costPer1MTokens(m.cost, m.tokens),
+        cacheHit: m.tokIn != null ? cacheHitRatio(m.tokCache ?? 0, m.tokIn) : null,
+        errorRate: m.requests > 0 ? (m.errors / m.requests) * 100 : null,
+      }));
 
-  if (loading) return <ChartSkeleton height={260} />;
-  if (!ranked.length) {
-    return <ChartEmptyState title="No models in this window" description="Per-model shares will appear here once traffic is recorded." />;
+    const peaks = {
+      requests: Math.max(...filtered.map((r) => r.raw.requests), 1),
+      cost: Math.max(...filtered.map((r) => r.raw.cost), 0),
+      costPer1M: Math.max(...filtered.map((r) => r.costPer1M ?? 0), 0),
+      latencyMs: Math.max(...filtered.map((r) => r.raw.latencyMs), 0),
+      errorRate: Math.max(...filtered.map((r) => r.errorRate ?? 0), 5),
+    };
+
+    const numVal = (r: EnrichedModel, key: Exclude<SortKey, 'name'>): number => {
+      switch (key) {
+        case 'requests':
+          return r.raw.requests;
+        case 'cost':
+          return r.raw.cost;
+        case 'costPer1M':
+          return r.costPer1M ?? -1;
+        case 'latencyMs':
+          return r.raw.latencyMs > 0 ? r.raw.latencyMs : Number.POSITIVE_INFINITY;
+        case 'cacheHit':
+          return r.cacheHit ?? -1;
+        case 'errorRate':
+          return r.errorRate ?? -1;
+      }
+    };
+
+    const sorted = [...filtered].sort((a, b) => {
+      if (sortKey === 'name') {
+        const cmp = a.raw.name.localeCompare(b.raw.name);
+        return sortDir === 'asc' ? cmp : -cmp;
+      }
+      const av = numVal(a, sortKey);
+      const bv = numVal(b, sortKey);
+      if (av === bv) return b.raw.requests - a.raw.requests;
+      return sortDir === 'asc' ? av - bv : bv - av;
+    });
+
+    return { sorted, peaks };
+  }, [models, sortKey, sortDir]);
+
+  if (loading) return <ChartSkeleton height={240} />;
+  if (!sorted.length) {
+    return (
+      <ChartEmptyState
+        title="No models in this window"
+        description="Per-model efficiency metrics will appear here once traffic is recorded."
+      />
+    );
   }
 
-  return (
-    <div className="grid items-center gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-      <ChartContainer
-        config={Object.fromEntries(ranked.map((m, i) => [m.name, { label: shortName(m.name), color: PALETTE.models[i % PALETTE.models.length] }]))}
-        className="h-[260px] w-full"
+  const handleExportCsv = () => {
+    exportCsv(
+      'verloc-model-comparison.csv',
+      [
+        'model',
+        'requests',
+        'errors',
+        'error_rate_pct',
+        'known_spend_usd',
+        'unknown_cost_requests',
+        'cost_per_1m_tokens_usd',
+        'tokens_total',
+        'tokens_in',
+        'tokens_out',
+        'tokens_cached',
+        'cache_hit_pct',
+        'avg_latency_ms',
+        'images',
+      ],
+      sorted.map((row) => {
+        const m = row.raw;
+        // Strict Verloc invariant: unknown/unpriced cost is left blank "", never written as 0.
+        const knownCost = m.cost > 0 ? m.cost.toFixed(6) : '';
+        return [
+          m.name,
+          m.requests,
+          m.errors,
+          row.errorRate !== null ? row.errorRate.toFixed(2) : '',
+          knownCost,
+          m.unknownCost ?? '',
+          row.costPer1M !== null ? row.costPer1M.toFixed(6) : '',
+          m.tokens,
+          m.tokIn ?? '',
+          m.tokOut ?? '',
+          m.tokCache ?? '',
+          row.cacheHit !== null ? row.cacheHit.toFixed(2) : '',
+          m.latencyMs > 0 ? Math.round(m.latencyMs) : '',
+          m.images,
+        ];
+      }),
+    );
+  };
+
+  const renderSortHead = (key: SortKey, label: string, align: 'left' | 'right' = 'right') => {
+    const active = sortKey === key;
+    const Icon = active ? (sortDir === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+    return (
+      <TableHead
+        className={align === 'right' ? 'text-right' : 'text-left'}
+        aria-sort={active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
       >
-        <RadarChart data={axes} outerRadius="72%">
-          <PolarGrid stroke="var(--color-edge-700)" />
-          <PolarAngleAxis dataKey="dim" tick={{ fill: 'var(--color-edge-400)', fontSize: 10, fontFamily: 'var(--font-mono)' }} />
-          <ChartTooltip
-            content={
-              <ChartTooltipContent
-                formatter={(value, name) => <span className="font-mono">{Number(value).toFixed(0)} / 100 · {shortName(String(name))}</span>}
-              />
-            }
-          />
-          {ranked.map((m, i) => {
-            const color = PALETTE.models[i % PALETTE.models.length];
-            return <Radar key={m.name} dataKey={m.name} name={shortName(m.name)} stroke={color} fill={color} fillOpacity={0.06} strokeWidth={1.5} />;
-          })}
-          <ChartLegend content={<ChartLegendContent />} />
-        </RadarChart>
-      </ChartContainer>
-      <ul className="min-w-0 divide-y divide-edge-700">
-        {ranked.map((m, i) => (
-          <li key={m.name} className="space-y-2 py-3 text-[11px]">
-            <div className="flex min-w-0 items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="size-2 shrink-0" style={{ background: PALETTE.models[i % PALETTE.models.length] }} />
-                <span className="min-w-0 truncate font-medium text-edge-100" title={m.name}>{shortName(m.name)}</span>
-              </div>
-              <span className="shrink-0 font-mono text-chart-4">{fmtMoney(m.cost)}</span>
-            </div>
-            <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 pl-4 text-[10px] sm:grid-cols-4">
-              <div><dt className="text-edge-500">Requests</dt><dd className="mt-0.5 font-mono text-edge-200">{fmtInt(m.requests)}</dd></div>
-              <div><dt className="text-edge-500">Errors</dt><dd className={`mt-0.5 font-mono ${m.errors > 0 ? 'text-destructive' : 'text-edge-200'}`}>{fmtInt(m.errors)}</dd></div>
-              <div><dt className="text-edge-500">Latency</dt><dd className="mt-0.5 font-mono text-edge-200">{fmtMs(m.latencyMs)}</dd></div>
-              <div>
-                <dt className="text-edge-500">{m.images > 0 && m.tokens === 0 ? 'Images' : 'Tokens'}</dt>
-                <dd className="mt-0.5 font-mono text-edge-200">
-                  {m.images > 0 && m.tokens === 0 ? `${fmtInt(m.images)} img` : fmtTokens(m.tokens)}
-                </dd>
-              </div>
-            </dl>
-          </li>
-        ))}
-      </ul>
-      <p className="border-t border-edge-700 pt-3 text-[10px] leading-relaxed text-edge-400 lg:col-span-2">Axes normalize each metric against the top-model peak (0–100) across the top 5 configured models in the selected date range.</p>
+        <button
+          type="button"
+          onClick={() => toggleSort(key)}
+          className={`inline-flex items-center gap-1 text-[10.5px] font-medium tracking-[0.06em] uppercase transition-colors ${
+            align === 'right' ? 'flex-row-reverse' : ''
+          } ${active ? 'text-primary' : 'text-edge-400 hover:text-edge-100'}`}
+        >
+          <span>{label}</span>
+          <Icon className="size-3 shrink-0" aria-hidden="true" />
+        </button>
+      </TableHead>
+    );
+  };
+
+  return (
+    <div className="min-w-0 space-y-3">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[11px] text-edge-400 tabular-nums">
+          <span className="text-edge-200">{fmtInt(sorted.length)}</span>{' '}
+          {sorted.length === 1 ? 'model' : 'models'} compared
+        </span>
+        <Button type="button" variant="outline" size="xs" onClick={handleExportCsv}>
+          <Download aria-hidden="true" />
+          Export CSV
+        </Button>
+      </div>
+
+      <div className="min-w-0 overflow-hidden border border-border bg-edge-950">
+        <Table className="text-[12px]">
+          <TableHeader>
+            <TableRow>
+              {renderSortHead('name', 'Model', 'left')}
+              {renderSortHead('requests', 'Requests')}
+              {renderSortHead('cost', 'Known Spend')}
+              {renderSortHead('costPer1M', '$/1M Tok')}
+              {renderSortHead('latencyMs', 'Avg Latency')}
+              {renderSortHead('cacheHit', 'Cache Hit %')}
+              {renderSortHead('errorRate', 'Error Rate')}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {sorted.map((row) => {
+              const m = row.raw;
+              const latStyle = latencyTone(m.latencyMs);
+              const errStyle = errorTone(row.errorRate ?? 0);
+              const costUnknown = m.cost <= 0 && (m.unknownCost ?? 0) > 0;
+
+              return (
+                <TableRow key={m.name}>
+                  <TableCell className="max-w-[170px] sm:max-w-[230px]">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ModelLogo id={m.name} size="xs" />
+                      <div className="min-w-0">
+                        <div
+                          className="truncate font-mono text-[12px] font-medium text-edge-100"
+                          title={m.name}
+                        >
+                          {shortName(m.name)}
+                        </div>
+                        <div className="font-mono text-[10px] text-edge-500 tabular-nums">
+                          {m.images > 0 && m.tokens === 0
+                            ? `${fmtInt(m.images)} img`
+                            : `${fmtTokens(m.tokens)} tok`}
+                        </div>
+                      </div>
+                    </div>
+                  </TableCell>
+
+                  <TableCell className="min-w-[96px] text-right sm:min-w-[110px]">
+                    <div className="font-mono font-medium text-edge-100 tabular-nums">
+                      {fmtInt(m.requests)}
+                    </div>
+                    <MetricBar
+                      pct={(m.requests / peaks.requests) * 100}
+                      color={PALETTE.requests}
+                    />
+                  </TableCell>
+
+                  <TableCell className="min-w-[100px] text-right sm:min-w-[115px]">
+                    <div
+                      className={`font-mono font-medium tabular-nums ${
+                        costUnknown ? 'text-amber-300' : m.cost > 0 ? 'text-chart-4' : 'text-edge-500'
+                      }`}
+                    >
+                      {costUnknown ? 'Unknown' : m.cost > 0 ? fmtMoney(m.cost) : '—'}
+                    </div>
+                    <MetricBar
+                      pct={peaks.cost > 0 ? (m.cost / peaks.cost) * 100 : 0}
+                      color={PALETTE.cost}
+                    />
+                  </TableCell>
+
+                  <TableCell className="min-w-[96px] text-right sm:min-w-[105px]">
+                    <div className="font-mono text-edge-200 tabular-nums">
+                      {row.costPer1M !== null ? fmtMoney(row.costPer1M) : '—'}
+                    </div>
+                    <MetricBar
+                      pct={
+                        peaks.costPer1M > 0 && row.costPer1M !== null
+                          ? (row.costPer1M / peaks.costPer1M) * 100
+                          : 0
+                      }
+                      color={PALETTE.tokens}
+                    />
+                  </TableCell>
+
+                  <TableCell className="min-w-[100px] text-right sm:min-w-[115px]">
+                    <div className={`font-mono font-medium tabular-nums ${latStyle.text}`}>
+                      {m.latencyMs > 0 ? fmtMs(m.latencyMs) : '—'}
+                    </div>
+                    <MetricBar
+                      pct={
+                        peaks.latencyMs > 0 && m.latencyMs > 0
+                          ? (m.latencyMs / peaks.latencyMs) * 100
+                          : 0
+                      }
+                      color={latStyle.bar}
+                    />
+                  </TableCell>
+
+                  <TableCell className="min-w-[96px] text-right sm:min-w-[110px]">
+                    <div
+                      className={`font-mono font-medium tabular-nums ${
+                        row.cacheHit !== null && row.cacheHit > 0
+                          ? 'text-emerald-400'
+                          : 'text-edge-400'
+                      }`}
+                    >
+                      {row.cacheHit !== null ? fmtPct(row.cacheHit, 1) : '—'}
+                    </div>
+                    <MetricBar pct={row.cacheHit ?? 0} color={PALETTE.cache} />
+                  </TableCell>
+
+                  <TableCell className="min-w-[100px] text-right sm:min-w-[115px]">
+                    <div className={`font-mono font-medium tabular-nums ${errStyle.text}`}>
+                      {row.errorRate !== null ? fmtPct(row.errorRate, 1) : '—'}
+                      {m.errors > 0 && (
+                        <span className="ml-1 text-[10px] font-normal text-edge-400">
+                          ({fmtInt(m.errors)})
+                        </span>
+                      )}
+                    </div>
+                    <MetricBar
+                      pct={
+                        row.errorRate !== null && row.errorRate > 0
+                          ? Math.max(4, (row.errorRate / peaks.errorRate) * 100)
+                          : 0
+                      }
+                      color={row.errorRate !== null && row.errorRate > 0 ? errStyle.bar : 'transparent'}
+                    />
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </div>
+
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-[11px] text-edge-400">
+        <span>
+          Bars are linearly normalized per column peak (Cache Hit % uses absolute 0–100% scale).
+        </span>
+        <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px]">
+          <span>Lower is better: Latency, Error Rate</span>
+          <span className="text-edge-600" aria-hidden="true">·</span>
+          <span>Higher is better: Cache Hit %</span>
+        </span>
+      </div>
     </div>
   );
 }

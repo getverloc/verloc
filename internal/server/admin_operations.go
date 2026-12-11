@@ -171,9 +171,9 @@ func normalizeOperations(ops []string) ([]string, error) {
 	for _, op := range ops {
 		op = strings.TrimSpace(op)
 		switch op {
-		case "chat", "embeddings", "images", "speech", "transcription":
+		case "chat", "embeddings", "images", "speech", "transcription", "systemone":
 		default:
-			return nil, fmt.Errorf("operations must be chat, embeddings, images, speech, or transcription")
+			return nil, fmt.Errorf("operations must be chat, embeddings, images, speech, transcription, or systemone")
 		}
 		if seen[op] {
 			continue
@@ -217,15 +217,16 @@ func applyModelRequest(cfg *Config, req modelUpsertReq, overwrite bool) error {
 		return err
 	}
 	if req.Kind != "" {
-		if req.Kind != "systemone" && operationsForKind(req.Kind) == nil {
+		if operationsForKind(req.Kind) == nil {
 			return fmt.Errorf("unsupported model kind %q", req.Kind)
 		}
 		if req.Kind == "systemone" {
 			p := cfg.Providers[req.Backend]
-			if p.APIFormat != "systemone" && !isCloudflareClef(p.BaseURL, req.Upstream) {
-				return fmt.Errorf("systemone requires a native System One provider")
+			if voiceFormat(p.APIFormat) {
+				return fmt.Errorf("systemone is not supported on dedicated voice providers (%s)", p.APIFormat)
 			}
-		} else if operations == nil {
+		}
+		if operations == nil {
 			operations = operationsForKind(req.Kind)
 		} else if len(operations) != 1 || operations[0] != req.Kind {
 			return fmt.Errorf("kind must match the selected operation")

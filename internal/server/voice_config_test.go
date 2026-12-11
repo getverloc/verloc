@@ -69,8 +69,11 @@ func TestVoiceFormatRejectedOnChatEndpoint(t *testing.T) {
 	if _, _, _, err := inferenceTarget("https://api.fish.audio", "fish", "s3-pro", "/audio/speech"); err != nil {
 		t.Fatalf("fish provider on audio endpoint: %v", err)
 	}
-	if _, _, _, err := inferenceTarget("https://api.openai.test/v1", "openai", "m", "/audio/speech"); err == nil {
-		t.Fatal("non-voice provider must be rejected on audio endpoint")
+	if _, _, _, err := inferenceTarget("https://api.openai.test/v1", "openai", "m", "/audio/speech"); err != nil {
+		t.Fatalf("openai multi-endpoint provider on audio endpoint: %v", err)
+	}
+	if _, _, _, err := inferenceTarget("https://api.systemone.test/v1", "systemone", "m", "/audio/speech"); err == nil {
+		t.Fatal("systemone-only provider must be rejected on audio endpoint")
 	}
 }
 

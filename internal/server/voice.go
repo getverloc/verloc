@@ -302,7 +302,7 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 	lastStatus := http.StatusServiceUnavailable
 	primaryFormat := ""
 	if b := rt.backends[primary.Backend]; b != nil {
-		primaryFormat = b.apiFormat
+		primaryFormat = normalizedVoiceFormat(b.apiFormat)
 	}
 	for _, cand := range candidates {
 		target := cand.target
@@ -315,7 +315,7 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 		}
 		// Voice ids and parameters are provider-specific: a cross-format
 		// fallback would silently send an ElevenLabs voice id to Fish.
-		if b.apiFormat != primaryFormat || !voiceFormat(b.apiFormat) {
+		if normalizedVoiceFormat(b.apiFormat) != primaryFormat || !supportsVoiceFormat(b.apiFormat) {
 			continue
 		}
 		if !cand.isPrimary && !targetSupportsOperation(rt.cfg, target, operation) {

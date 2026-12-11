@@ -10,6 +10,22 @@ export interface TimeRange {
 }
 
 export const DAY_MS = 86_400_000;
+export const HOUR_MS = 3_600_000;
+
+export interface QuickPreset {
+  id: '1h' | '6h' | '24h' | '7d' | '30d';
+  label: string;
+  ms: number;
+  calendarDays?: number;
+}
+
+export const QUICK_PRESETS: readonly QuickPreset[] = [
+  { id: '1h', label: '1h', ms: HOUR_MS },
+  { id: '6h', label: '6h', ms: 6 * HOUR_MS },
+  { id: '24h', label: '24h', ms: DAY_MS },
+  { id: '7d', label: '7d', ms: 7 * DAY_MS, calendarDays: 7 },
+  { id: '30d', label: '30d', ms: 30 * DAY_MS, calendarDays: 30 },
+] as const;
 
 export function startOfDay(ts: number): number {
   const d = new Date(ts);
@@ -49,6 +65,33 @@ export function makeTimeRange(from: number, to: number | null = null, now = Date
     key: `${from}:${to ?? 'now'}`,
     ms,
   };
+}
+
+export function makePresetRange(preset: QuickPreset, now = Date.now()): TimeRange {
+  if (preset.calendarDays) {
+    const today = startOfDay(now);
+    const d = new Date(today);
+    d.setDate(d.getDate() - (preset.calendarDays - 1));
+    return makeTimeRange(d.getTime(), null, now);
+  }
+  return makeTimeRange(now - preset.ms, null, now);
+}
+
+export function matchQuickPreset(range: TimeRange, now = Date.now()): QuickPreset['id'] | null {
+  if (range.to !== null) return null;
+  for (const preset of QUICK_PRESETS) {
+    if (preset.calendarDays) {
+      const today = startOfDay(now);
+      const d = new Date(today);
+      d.setDate(d.getDate() - (preset.calendarDays - 1));
+      if (Math.abs(range.from - d.getTime()) <= 60_000) return preset.id;
+    } else {
+      const span = now - range.from;
+      const tolerance = Math.max(120_000, preset.ms * 0.06);
+      if (Math.abs(span - preset.ms) <= tolerance) return preset.id;
+    }
+  }
+  return null;
 }
 
 export function defaultRange(now = Date.now()): TimeRange {

@@ -364,23 +364,23 @@ func TestModelKindValidation(t *testing.T) {
 	for _, tc := range []struct {
 		kind   string
 		ops    []string
-		native bool
+		format string
 		valid  bool
 	}{
-		{"video", nil, false, false},
-		{"images", []string{"chat"}, false, false},
-		{"images", nil, false, true},
-		{"systemone", nil, false, false},
-		{"systemone", nil, true, true},
+		{"video", nil, "openai", false},
+		{"images", []string{"chat"}, "openai", false},
+		{"images", nil, "openai", true},
+		{"systemone", nil, "openai", true},
+		{"systemone", nil, "systemone", true},
+		{"systemone", []string{"chat"}, "openai", false},
+		{"systemone", nil, "fish", false},
 	} {
 		cfg := runtimeConfig("https://upstream.example/v1")
 		cfg.applyDefaults()
-		if tc.native {
-			cfg.Providers["primary"].APIFormat = "systemone"
-		}
+		cfg.Providers["primary"].APIFormat = tc.format
 		err := applyModelRequest(cfg, modelUpsertReq{ID: "test-kind", Backend: "primary", Upstream: "test", Kind: tc.kind, Operations: tc.ops}, false)
 		if (err == nil) != tc.valid {
-			t.Fatalf("kind=%s ops=%v native=%v err=%v", tc.kind, tc.ops, tc.native, err)
+			t.Fatalf("kind=%s ops=%v format=%s err=%v", tc.kind, tc.ops, tc.format, err)
 		}
 		if err != nil {
 			if _, ok := cfg.ModelMap["test-kind"]; ok {

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CalendarRange, ChevronLeft, ChevronRight, Radio } from 'lucide-react';
+import { CalendarRange, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -44,7 +44,6 @@ function combineDateAndTime(dateStr: string, timeStr: string, fallbackEnd: boole
 
 function monthMatrix(year: number, month: number): { ts: number; day: number; inMonth: boolean }[] {
   const first = new Date(year, month, 1);
-  // Monday = 0 .. Sunday = 6
   const lead = (first.getDay() + 6) % 7;
   const start = new Date(year, month, 1 - lead);
   const cells: { ts: number; day: number; inMonth: boolean }[] = [];
@@ -164,7 +163,7 @@ export function DateRangePicker({
     setOpen(false);
   };
 
-  const renderMonth = (ym: { year: number; month: number }) => {
+  const renderMonth = (ym: { year: number; month: number }, className = '') => {
     const label = new Date(ym.year, ym.month, 1).toLocaleDateString(undefined, {
       month: 'long',
       year: 'numeric',
@@ -175,14 +174,14 @@ export function DateRangePicker({
     const todayDay = startOfDay(openedAt);
 
     return (
-      <div key={`${ym.year}-${ym.month}`} className="min-w-0 flex-1">
-        <div className="mb-2 text-center text-[11px] font-medium text-edge-100">{label}</div>
-        <div className="grid grid-cols-7 gap-0.5 text-center text-[9px] uppercase tracking-wider text-edge-400">
+      <div key={`${ym.year}-${ym.month}`} className={`min-w-0 flex-1 ${className}`}>
+        <div className="mb-2 text-center font-mono text-[11.5px] font-medium text-edge-100">{label}</div>
+        <div className="grid grid-cols-7 gap-0.5 text-center font-mono text-[10px] uppercase tracking-wider text-edge-500">
           {WEEKDAYS.map((w) => (
             <div key={w} className="py-1">{w}</div>
           ))}
         </div>
-        <div className="grid grid-cols-7 gap-0.5 text-[11px]">
+        <div className="grid grid-cols-7 gap-0.5 text-[11.5px]">
           {cells.map((cell) => {
             const cellDay = startOfDay(cell.ts);
             const isStart = startDay !== null && cellDay === startDay;
@@ -196,11 +195,11 @@ export function DateRangePicker({
                 disabled={isFuture}
                 onClick={() => selectCalendarDay(cell.ts)}
                 className={[
-                  'h-7 w-full text-center tabular-nums transition-colors',
+                  'h-8 w-full text-center font-mono tabular-nums transition-colors duration-100 sm:h-7',
                   !cell.inMonth ? 'text-edge-600' : 'text-edge-200',
-                  isFuture ? 'cursor-not-allowed opacity-35' : 'hover:bg-edge-800 hover:text-edge-100',
-                  inSpan ? 'bg-primary/10 text-edge-100' : '',
-                  isStart || isEnd ? 'border border-primary bg-primary/25 font-medium text-primary' : '',
+                  isFuture ? 'cursor-not-allowed opacity-30' : 'hover:bg-edge-800 hover:text-edge-100',
+                  inSpan ? 'bg-primary/12 text-edge-100' : '',
+                  isStart || isEnd ? 'border border-primary/70 bg-primary/20 font-medium text-primary' : '',
                 ].filter(Boolean).join(' ')}
               >
                 {cell.day}
@@ -220,28 +219,30 @@ export function DateRangePicker({
             variant="outline"
             size="sm"
             aria-label={`Date range: ${range.label}`}
-            className="gap-2.5 border-edge-600 bg-edge-950 px-3 text-[11px] text-edge-100 hover:border-primary/50"
+            className="h-8 w-full max-w-full justify-between gap-2 border-edge-600 bg-edge-950 px-3 font-mono text-[11.5px] text-edge-100 hover:border-primary/60 sm:w-auto sm:justify-start"
           />
         }
       >
-        <CalendarRange className="size-3.5 text-primary" aria-hidden="true" />
-        <span className="tabular-nums">{range.label}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <CalendarRange className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="truncate tabular-nums">{range.label}</span>
+        </span>
         {range.to === null && (
-          <span className="inline-flex items-center gap-1 border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-primary">
-            <Radio className="size-2.5" aria-hidden="true" />Live
+          <span className="shrink-0 border border-primary/35 bg-primary/10 px-1.5 py-0.5 text-[9.5px] font-medium uppercase tracking-wider text-primary">
+            LIVE
           </span>
         )}
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(560px,calc(100vw-1.5rem))] p-4">
-        <div className="space-y-4">
-          <div className="flex items-center justify-between border-b border-edge-700 pb-3">
-            <div>
-              <div className="text-[10px] uppercase tracking-[.16em] text-primary">Custom date range</div>
-              <p className="mt-0.5 text-[10px] text-edge-400">
-                {pickStage === 'start' ? 'Select start date on calendar or enter exact timestamps below.' : 'Select end date on calendar.'}
+      <PopoverContent align="end" className="max-h-[calc(100dvh-5rem)] w-[min(560px,calc(100vw-1rem))] overflow-y-auto p-3.5 sm:p-4">
+        <div className="space-y-3.5 sm:space-y-4">
+          <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+            <div className="min-w-0">
+              <div className="font-heading text-[15px] font-medium tracking-[0.01em] text-foreground">Reporting window</div>
+              <p className="mt-0.5 text-[11.5px] text-edge-400">
+                {pickStage === 'start' ? 'Select start date on calendar or enter exact timestamps below.' : 'Now select an end date on the calendar.'}
               </p>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <Button
                 type="button"
                 variant="outline"
@@ -273,18 +274,19 @@ export function DateRangePicker({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {renderMonth(prevMonth)}
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+            {renderMonth(prevMonth, 'hidden sm:block')}
             {renderMonth(cursorMonth)}
           </div>
 
-          <div className="grid grid-cols-1 gap-3 border-t border-edge-700 pt-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="drp-from-date" className="text-[10px] uppercase tracking-[.12em] text-edge-400">Start (local)</Label>
-              <div className="grid grid-cols-[1fr_96px] gap-1.5">
+          <div className="grid grid-cols-1 gap-3 border-t border-border pt-3 sm:grid-cols-2">
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="drp-from-date" className="text-[11px] text-edge-400">Start (local)</Label>
+              <div className="grid grid-cols-1 gap-1.5 min-[380px]:grid-cols-[minmax(0,1fr)_100px]">
                 <Input
                   id="drp-from-date"
                   type="date"
+                  className="font-mono text-[11.5px]"
                   value={fromDate}
                   onChange={(e) => { setFromDate(e.target.value); setValidationError(''); }}
                 />
@@ -292,24 +294,26 @@ export function DateRangePicker({
                   id="drp-from-time"
                   aria-label="Start time"
                   type="time"
+                  className="font-mono text-[11.5px]"
                   value={fromTime}
                   onChange={(e) => { setFromTime(e.target.value); setValidationError(''); }}
                 />
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="drp-to-date" className="text-[10px] uppercase tracking-[.12em] text-edge-400">End (local)</Label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[10px] text-edge-300">
-                  <Switch checked={liveEnd} onCheckedChange={(checked) => { setLiveEnd(checked); setValidationError(''); }} />
-                  <span>Through now (live)</span>
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="drp-to-date" className="text-[11px] text-edge-400">End (local)</Label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-edge-300">
+                  <Switch size="sm" checked={liveEnd} onCheckedChange={(checked) => { setLiveEnd(checked); setValidationError(''); }} />
+                  <span>Live (now)</span>
                 </label>
               </div>
-              <div className="grid grid-cols-[1fr_96px] gap-1.5">
+              <div className="grid grid-cols-1 gap-1.5 min-[380px]:grid-cols-[minmax(0,1fr)_100px]">
                 <Input
                   id="drp-to-date"
                   type="date"
+                  className="font-mono text-[11.5px]"
                   disabled={liveEnd}
                   value={toDate}
                   onChange={(e) => { setToDate(e.target.value); setValidationError(''); }}
@@ -318,6 +322,7 @@ export function DateRangePicker({
                   id="drp-to-time"
                   aria-label="End time"
                   type="time"
+                  className="font-mono text-[11.5px]"
                   disabled={liveEnd}
                   value={toTime}
                   onChange={(e) => { setToTime(e.target.value); setValidationError(''); }}
@@ -327,18 +332,18 @@ export function DateRangePicker({
           </div>
 
           {validationError && (
-            <p role="alert" className="border border-destructive/40 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
+            <p role="alert" className="border border-destructive/35 bg-destructive/10 px-3 py-2 text-[11.5px] text-destructive">
               {validationError}
             </p>
           )}
 
-          <div className="flex items-center justify-between gap-2 border-t border-edge-700 pt-3">
-            <span className="text-[10px] text-edge-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+            <span className="min-w-0 font-mono text-[11px] text-edge-400">
               {draftFromTs !== null
                 ? makeTimeRange(draftFromTs, liveEnd ? null : draftToTs, openedAt).label
                 : 'Select start and end dates'}
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>
                 Cancel
               </Button>

@@ -304,6 +304,8 @@ func metaToModelInfo(id string, meta *ModelMeta, mapVal string) modelInfo {
 			typeName = "speech"
 		case "transcription":
 			typeName = "transcription"
+		case "systemone":
+			typeName = "systemone"
 		}
 	}
 	return modelInfo{

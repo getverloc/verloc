@@ -560,7 +560,7 @@ func TestVoiceRequiresExplicitOperation(t *testing.T) {
 }
 
 func TestVoiceProviderFormatMismatchRejected(t *testing.T) {
-	s := voiceGateway(t, "openai", func(w http.ResponseWriter, r *http.Request) { t.Error("must not call") }, nil)
+	s := voiceGateway(t, "systemone", func(w http.ResponseWriter, r *http.Request) { t.Error("must not call") }, nil)
 	w := voiceCall(s, "/v1/audio/speech", `{"model":"voice/test","input":"x"}`, jsonType)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("non-voice provider on audio endpoint: status=%d, want 400", w.Code)

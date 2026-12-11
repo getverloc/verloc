@@ -131,7 +131,11 @@ func (s *Server) runHedgedChat(
 		if p := rt.cfg.Providers[cand.target.Backend]; p != nil && p.Disabled {
 			continue
 		}
-		upURL, upModel, _, routeErr := inferenceTarget(b.baseURL, b.apiFormat, cand.target.Upstream, endpoint)
+		candModelID := ""
+		if cand.isPrimary {
+			candModelID = rec.Model
+		}
+		upURL, upModel, _, routeErr := inferenceTargetForModel(b.baseURL, b.apiFormat, cand.target.Upstream, endpoint, isSystemOneTarget(rt.cfg, cand.target, candModelID))
 		if routeErr != nil {
 			continue
 		}
