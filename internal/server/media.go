@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"mime"
@@ -88,23 +87,23 @@ type mediaRequest struct {
 	stream        bool
 	multipart     bool
 	contentType   string
+	boundary      string
 	size, quality string
 }
 
 func parseMediaRequest(raw []byte, contentType string) (mediaRequest, error) {
 	req := mediaRequest{contentType: contentType}
-	if strings.TrimSpace(contentType) == "" {
-		contentType = "application/json"
-	}
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		return req, errors.New("invalid content type")
-	}
-	if mediaType == "multipart/form-data" {
-		return parseMediaMultipart(raw, contentType)
-	}
-	if mediaType != "application/json" {
-		return req, errors.New("expected application/json or multipart/form-data")
+	if contentType != "" && contentType != "application/json" && strings.TrimSpace(contentType) != "" {
+		mediaType, params, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			return req, errors.New("invalid content type")
+		}
+		if mediaType == "multipart/form-data" {
+			return parseMediaMultipartWithBoundary(raw, contentType, params["boundary"])
+		}
+		if mediaType != "application/json" {
+			return req, errors.New("expected application/json or multipart/form-data")
+		}
 	}
 	var body struct {
 		Model   string `json:"model"`
@@ -121,13 +120,20 @@ func parseMediaRequest(raw []byte, contentType string) (mediaRequest, error) {
 }
 
 func parseMediaMultipart(raw []byte, contentType string) (mediaRequest, error) {
-	req := mediaRequest{multipart: true, contentType: contentType}
 	_, params, err := mime.ParseMediaType(contentType)
-	if err != nil || params["boundary"] == "" {
+	if err != nil {
+		return mediaRequest{multipart: true, contentType: contentType}, errors.New("invalid multipart content type")
+	}
+	return parseMediaMultipartWithBoundary(raw, contentType, params["boundary"])
+}
+
+func parseMediaMultipartWithBoundary(raw []byte, contentType, boundary string) (mediaRequest, error) {
+	req := mediaRequest{multipart: true, contentType: contentType, boundary: boundary}
+	if boundary == "" {
 		return req, errors.New("invalid multipart content type")
 	}
-	mr := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
-	seen := map[string]bool{}
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
+	var seen uint8
 	parts := 0
 	for {
 		p, e := mr.NextRawPart()
@@ -145,12 +151,22 @@ func parseMediaMultipart(raw []byte, contentType string) (mediaRequest, error) {
 		if name == "" {
 			return req, errors.New("multipart field name required")
 		}
+		var bit uint8
 		switch name {
-		case "model", "stream", "size", "quality":
-			if seen[name] || p.FileName() != "" {
+		case "model":
+			bit = 1 << 0
+		case "stream":
+			bit = 1 << 1
+		case "size":
+			bit = 1 << 2
+		case "quality":
+			bit = 1 << 3
+		}
+		if bit != 0 {
+			if seen&bit != 0 || p.FileName() != "" {
 				return req, errors.New("duplicate or invalid multipart metadata")
 			}
-			seen[name] = true
+			seen |= bit
 			b, e := io.ReadAll(io.LimitReader(p, 1025))
 			if e != nil || len(b) > 1024 {
 				return req, errors.New("multipart metadata too large")
@@ -169,10 +185,8 @@ func parseMediaMultipart(raw []byte, contentType string) (mediaRequest, error) {
 			case "quality":
 				req.quality = v
 			}
-		default:
-			if _, e = io.Copy(io.Discard, p); e != nil {
-				return req, errors.New("malformed multipart body")
-			}
+		} else if _, e = io.Copy(io.Discard, p); e != nil {
+			return req, errors.New("malformed multipart body")
 		}
 	}
 	if req.model == "" {
@@ -189,8 +203,16 @@ func rewriteMultipartModel(raw []byte, contentType, model string) ([]byte, strin
 	if err != nil || params["boundary"] == "" {
 		return nil, "", errors.New("invalid multipart content type")
 	}
-	mr := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
+	return rewriteMultipartModelWithBoundary(raw, params["boundary"], model)
+}
+
+func rewriteMultipartModelWithBoundary(raw []byte, boundary, model string) ([]byte, string, error) {
+	if boundary == "" {
+		return nil, "", errors.New("invalid multipart content type")
+	}
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
 	var buf bytes.Buffer
+	buf.Grow(len(raw) + len(model) + 128)
 	mw := multipart.NewWriter(&buf)
 	found := false
 	for {
@@ -343,7 +365,7 @@ func (s *Server) forwardMedia(w http.ResponseWriter, r *http.Request, endpoint s
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(time.Duration(limits.QueueTimeoutSeconds) * time.Second))
 	r.Body = http.MaxBytesReader(tw.ResponseWriter, r.Body, limits.MaxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readRequestBody(r.Body, r.ContentLength, limits.MaxBodyBytes)
 	_ = r.Body.Close()
 	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -510,7 +532,7 @@ func (s *Server) forwardMedia(w http.ResponseWriter, r *http.Request, endpoint s
 			req.Header.Set("X-Request-ID", id)
 			req.Header.Set("Content-Type", contentType)
 			if !b.noAuth {
-				req.Header.Set(b.authHeader, fmt.Sprintf(b.authFormat, ks.Key))
+				b.setAuthHeader(req.Header, ks.Key)
 			}
 			attempt := RequestAttempt{Backend: b.name, Upstream: target.Upstream, Outcome: "upstream_error"}
 			finishAttempt := func(status int, outcome string) {
@@ -580,7 +602,7 @@ func (s *Server) forwardMedia(w http.ResponseWriter, r *http.Request, endpoint s
 			idleTimeout := time.Duration(limits.StreamIdleTimeoutSeconds) * time.Second
 			idle := newIdleReader(resp.Body, idleTimeout, cancel)
 			absTimer := time.AfterFunc(maxPost200Duration, cancel)
-			sb, rerr := readSpillBody(io.LimitReader(idle, maxNonStreamBody+1))
+			sb, rerr := readSpillBodyWithHint(io.LimitReader(idle, maxNonStreamBody+1), resp.ContentLength)
 			absTimer.Stop()
 			_ = idle.Close()
 			cancel()
@@ -627,7 +649,12 @@ func (s *Server) forwardMedia(w http.ResponseWriter, r *http.Request, endpoint s
 			}
 			w.WriteHeader(resp.StatusCode)
 			_ = controller.SetWriteDeadline(time.Now().Add(time.Duration(limits.StreamIdleTimeoutSeconds) * time.Second))
-			_, writeErr := io.Copy(w, sb.reader())
+			var writeErr error
+			if sb.file == nil {
+				_, writeErr = w.Write(sb.mem)
+			} else {
+				_, writeErr = io.Copy(w, sb.reader())
+			}
 			sb.close()
 			_ = controller.SetWriteDeadline(time.Time{})
 			if writeErr != nil {
@@ -652,6 +679,9 @@ func (s *Server) forwardMedia(w http.ResponseWriter, r *http.Request, endpoint s
 // touch these payloads.
 func remapMediaBody(raw []byte, media mediaRequest, upstreamModel string) ([]byte, string, error) {
 	if media.multipart {
+		if media.boundary != "" {
+			return rewriteMultipartModelWithBoundary(raw, media.boundary, upstreamModel)
+		}
 		return rewriteMultipartModel(raw, media.contentType, upstreamModel)
 	}
 	return remapBody(raw, upstreamModel, false, ""), "application/json", nil

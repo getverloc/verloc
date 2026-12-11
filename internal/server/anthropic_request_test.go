@@ -271,7 +271,7 @@ func TestAnthropicCountGlobalConcurrencyAndQueuedCancellation(t *testing.T) {
 	defer tick.Stop()
 	for {
 		s.admissionMu.Lock()
-		queued := s.queued
+		queued := s.admissionQueued()
 		s.admissionMu.Unlock()
 		if queued == 1 {
 			break

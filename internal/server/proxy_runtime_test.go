@@ -300,7 +300,7 @@ func TestGatewayCanceledRequestReleasesAdmission(t *testing.T) {
 		t.Fatalf("canceled request=%+v", rec)
 	}
 	s.admissionMu.Lock()
-	active, queued := s.active, s.queued
+	active, queued := s.admissionActive(), s.admissionQueued()
 	s.admissionMu.Unlock()
 	if active != 0 || queued != 0 {
 		t.Fatalf("admission leaked active=%d queued=%d", active, queued)
@@ -320,7 +320,7 @@ func TestGatewayQueueBoundCancellationAndLiveResize(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		s.admissionMu.Lock()
-		n := s.queued
+		n := s.admissionQueued()
 		s.admissionMu.Unlock()
 		if n == 1 {
 			break
@@ -342,7 +342,7 @@ func TestGatewayQueueBoundCancellationAndLiveResize(t *testing.T) {
 	deadline = time.Now().Add(time.Second)
 	for {
 		s.admissionMu.Lock()
-		n := s.queued
+		n := s.admissionQueued()
 		s.admissionMu.Unlock()
 		if n == 1 {
 			break
@@ -365,8 +365,8 @@ func TestGatewayQueueBoundCancellationAndLiveResize(t *testing.T) {
 	}
 	s.releaseGateway()
 	s.releaseGateway()
-	if s.active != 0 || s.queued != 0 {
-		t.Fatalf("leaked gate state active=%d queued=%d", s.active, s.queued)
+	if s.admissionActive() != 0 || s.admissionQueued() != 0 {
+		t.Fatalf("leaked gate state active=%d queued=%d", s.admissionActive(), s.admissionQueued())
 	}
 }
 
@@ -499,7 +499,7 @@ func TestGatewayClientWriteFailureIsCanceledNotSuccessful(t *testing.T) {
 		t.Fatalf("attempts=%+v", rec.AttemptLog)
 	}
 	s.admissionMu.Lock()
-	active := s.active
+	active := s.admissionActive()
 	s.admissionMu.Unlock()
 	if active != 0 {
 		t.Fatalf("disconnect leaked %d admissions", active)

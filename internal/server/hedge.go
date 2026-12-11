@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -196,7 +195,7 @@ func (s *Server) runHedgedChat(
 		req.Header.Set("X-Request-ID", id)
 		req.Header.Set("Content-Type", "application/json")
 		if !e.b.noAuth {
-			req.Header.Set(e.b.authHeader, fmt.Sprintf(e.b.authFormat, ks.Key))
+			e.b.setAuthHeader(req.Header, ks.Key)
 		}
 		if e.b.synthesizeCLI {
 			req.Header.Set("User-Agent", "opencode-cli/1.0.0")

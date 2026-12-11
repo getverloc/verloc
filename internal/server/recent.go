@@ -79,7 +79,11 @@ func sanitizeRecord(r ReqRecord) ReqRecord {
 		r.ErrMsg = "Request did not complete successfully"
 	}
 	r.Outcome = safeOutcome(r.Outcome, r.OK)
-	r.AttemptLog = append([]RequestAttempt(nil), r.AttemptLog...)
+	if len(r.AttemptLog) > 0 {
+		r.AttemptLog = append([]RequestAttempt(nil), r.AttemptLog...)
+	} else {
+		r.AttemptLog = nil
+	}
 	for i := range r.AttemptLog {
 		a := &r.AttemptLog[i]
 		a.Outcome = safeOutcome(a.Outcome, a.Status >= 200 && a.Status < 300)

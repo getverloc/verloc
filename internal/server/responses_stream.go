@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,8 +44,10 @@ type responsesStreamState struct {
 	outputTok  uint64
 	cacheTok   uint64
 	usageKnown bool
-	finished   bool
-	created    int64
+	finished bool
+	created  int64
+	outBuf   []byte
+	buffered bool
 }
 
 type responsesToolState struct {
@@ -60,7 +63,6 @@ func newResponsesStreamState(model string) *responsesStreamState {
 	return &responsesStreamState{
 		model:   model,
 		respID:  "resp_" + randomUUID(),
-		tools:   make(map[int]*responsesToolState),
 		created: time.Now().Unix(),
 	}
 }
@@ -92,8 +94,50 @@ func (r *responsesStreamState) seqNext(payload map[string]any) map[string]any {
 	return payload
 }
 
+func (r *responsesStreamState) flushBuf(w http.ResponseWriter) error {
+	if len(r.outBuf) == 0 {
+		return nil
+	}
+	_, err := w.Write(r.outBuf)
+	r.outBuf = r.outBuf[:0]
+	if err != nil {
+		return &streamClientError{err}
+	}
+	return nil
+}
+
 func (r *responsesStreamState) emit(w http.ResponseWriter, payload map[string]any) error {
-	return writeResponsesEvent(w, r.seqNext(payload))
+	payload = r.seqNext(payload)
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	kind, _ := payload["type"].(string)
+	r.outBuf = append(r.outBuf, "event: "...)
+	r.outBuf = append(r.outBuf, kind...)
+	r.outBuf = append(r.outBuf, "\ndata: "...)
+	r.outBuf = append(r.outBuf, b...)
+	r.outBuf = append(r.outBuf, "\n\n"...)
+	if !r.buffered || len(r.outBuf) >= sseCoalesceFlushBytes {
+		return r.flushBuf(w)
+	}
+	return nil
+}
+
+func (r *responsesStreamState) emitTextDeltaQuoted(w http.ResponseWriter, quoted []byte) error {
+	seq := r.seq
+	r.seq++
+	r.outBuf = append(r.outBuf, "event: response.output_text.delta\ndata: {\"content_index\":0,\"delta\":"...)
+	r.outBuf = append(r.outBuf, quoted...)
+	r.outBuf = append(r.outBuf, ",\"item_id\":\""...)
+	r.outBuf = append(r.outBuf, r.itemID...)
+	r.outBuf = append(r.outBuf, "\",\"output_index\":0,\"sequence_number\":"...)
+	r.outBuf = strconv.AppendInt(r.outBuf, int64(seq), 10)
+	r.outBuf = append(r.outBuf, ",\"type\":\"response.output_text.delta\"}\n\n"...)
+	if !r.buffered || len(r.outBuf) >= sseCoalesceFlushBytes {
+		return r.flushBuf(w)
+	}
+	return nil
 }
 
 // base is the response object echoed on created/in_progress/completed. It
@@ -274,11 +318,14 @@ func (r *responsesStreamState) finish(w http.ResponseWriter, status string) erro
 }
 
 // ingestUsage reads usage from a chat chunk that carries it.
-func (r *responsesStreamState) ingestUsage(payload []byte) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) {
-		return
+func (r *responsesStreamState) applyUsage(payload []byte, parsed bool, in, out, cache uint64, known bool) {
+	if !parsed {
+		if !bytes.Contains(payload, usageMarker) {
+			return
+		}
+		in, out, cache, known = usageOf(payload)
 	}
-	if in, out, cache, known := usageOf(payload); known {
+	if known {
 		r.inputTok, r.outputTok, r.cacheTok = in, out, cache
 		r.usageKnown = true
 	}
@@ -286,6 +333,32 @@ func (r *responsesStreamState) ingestUsage(payload []byte) {
 
 // ingestChunk translates one chat SSE data payload into Responses events.
 func (r *responsesStreamState) ingestChunk(w http.ResponseWriter, payload []byte) error {
+	return r.ingestChunkWithUsage(w, payload, false, 0, 0, 0, false)
+}
+
+func (r *responsesStreamState) ingestChunkWithUsage(w http.ResponseWriter, payload []byte, usageParsed bool, uIn, uOut, uCache uint64, uKnown bool) error {
+	if contentQuoted, reasonQuoted, handled := parseSimpleChatDelta(payload); handled {
+		if len(contentQuoted) > 0 {
+			if err := r.openText(w); err != nil {
+				return err
+			}
+			r.text.Write(contentQuoted[1 : len(contentQuoted)-1])
+			if err := r.emitTextDeltaQuoted(w, contentQuoted); err != nil {
+				return err
+			}
+		}
+		if len(reasonQuoted) > 0 {
+			if err := r.openText(w); err != nil {
+				return err
+			}
+			r.text.Write(reasonQuoted[1 : len(reasonQuoted)-1])
+			if err := r.emitTextDeltaQuoted(w, reasonQuoted); err != nil {
+				return err
+			}
+		}
+		r.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
+		return nil
+	}
 	var chunk struct {
 		Type    string `json:"type"`
 		Choices []struct {
@@ -314,7 +387,7 @@ func (r *responsesStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		return nil
 	}
 	if len(chunk.Choices) == 0 {
-		r.ingestUsage(payload)
+		r.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
 		return nil
 	}
 	delta := chunk.Choices[0].Delta
@@ -356,6 +429,9 @@ func (r *responsesStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		if tc.Index != nil {
 			index = *tc.Index
 		}
+		if r.tools == nil {
+			r.tools = make(map[int]*responsesToolState)
+		}
 		tool := r.tools[index]
 		if tool == nil {
 			tool = &responsesToolState{itemID: "fc_" + randomUUID()}
@@ -391,7 +467,7 @@ func (r *responsesStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 			}
 		}
 	}
-	r.ingestUsage(payload)
+	r.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
 	return nil
 }
 
@@ -399,27 +475,37 @@ func (r *responsesStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 // Responses event sequence to w.
 func streamCopyResponses(w http.ResponseWriter, src io.Reader, model string, onUsage func(in, out, cache uint64), onFirst func()) error {
 	state := newResponsesStreamState(model)
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 4096), maxSSELineBytes)
+	bufPtr := sseEventBufPool.Get().(*[]byte)
+	state.outBuf = (*bufPtr)[:0]
+	state.buffered = true
+	defer func() {
+		if cap(state.outBuf) <= maxPooledBufCap {
+			*bufPtr = state.outBuf[:0]
+			sseEventBufPool.Put(bufPtr)
+		}
+	}()
+
+	br := sseReaderPool.Get().(*bufio.Reader)
+	br.Reset(src)
+	defer func() {
+		br.Reset(nil)
+		sseReaderPool.Put(br)
+	}()
+	var lineScratch []byte
+
 	// terminal: the stream signalled completion ([DONE] or a terminal event).
 	// failed: the stream ended in an upstream error.
 	// sawFinish: a finish_reason arrived (a success signal, not a failure).
 	terminal, failed, sawFinish := false, false, false
 	flusher, _ := w.(http.Flusher)
+	flushErr, hasFlushErr := w.(interface{ FlushError() error })
 	lastPing := time.Now()
-	// Responses clients use inter-event gaps for idle detection; the gateway
-	// keeps them bounded the same way the Anthropic translator does.
-	maybePing := func() error {
-		if time.Since(lastPing) < 15*time.Second {
-			return nil
-		}
-		lastPing = time.Now()
-		_, err := w.Write([]byte(": ping\n\n"))
-		return err
-	}
 	flush := func() error {
-		if f, ok := w.(interface{ FlushError() error }); ok {
-			if err := f.FlushError(); err != nil {
+		if err := state.flushBuf(w); err != nil {
+			return err
+		}
+		if hasFlushErr {
+			if err := flushErr.FlushError(); err != nil {
 				return &streamClientError{err}
 			}
 		} else if flusher != nil {
@@ -427,64 +513,97 @@ func streamCopyResponses(w http.ResponseWriter, src io.Reader, model string, onU
 		}
 		return nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
+	// Responses clients use inter-event gaps for idle detection; the gateway
+	// keeps them bounded the same way the Anthropic translator does.
+	maybePing := func() error {
+		if time.Since(lastPing) < 15*time.Second {
+			return nil
+		}
+		lastPing = time.Now()
+		if err := state.flushBuf(w); err != nil {
+			return err
+		}
+		_, err := w.Write([]byte(": ping\n\n"))
+		return err
+	}
+	for {
+		line, nextScratch, eof, err := readSSELine(br, lineScratch, maxSSELineBytes)
+		lineScratch = nextScratch
+		if err != nil {
+			return err
+		}
+		if eof {
+			break
+		}
+		if !bytes.HasPrefix(line, sseDataPrefix) {
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
+		data := bytes.TrimSpace(line[len(sseDataPrefix):])
+		if len(data) == 0 {
 			continue
 		}
-		if payload == "[DONE]" {
+		if bytes.Equal(data, sseDonePayload) {
 			terminal = true
 		} else {
-			data := []byte(payload)
-			var probe struct {
-				Type    string          `json:"type"`
-				Error   json.RawMessage `json:"error"`
-				Choices []struct {
-					Finish *string `json:"finish_reason"`
-				} `json:"choices"`
-			}
-			if json.Unmarshal(data, &probe) == nil {
-				switch probe.Type {
-				case "response.completed":
-					terminal = true
-				case "response.failed", "response.incomplete", "error":
-					// An upstream that already speaks Responses: surface its
-					// failure rather than inventing success.
-					terminal, failed = true, true
+			if needsSSEEventParse(data) {
+				var probe struct {
+					Type    string          `json:"type"`
+					Error   json.RawMessage `json:"error"`
+					Choices []struct {
+						Finish *string `json:"finish_reason"`
+					} `json:"choices"`
 				}
-				if len(probe.Error) > 0 && string(probe.Error) != "null" {
-					terminal, failed = true, true
-				}
-				for _, c := range probe.Choices {
-					if c.Finish != nil {
-						sawFinish = true
+				if json.Unmarshal(data, &probe) == nil {
+					switch probe.Type {
+					case "response.completed":
+						terminal = true
+					case "response.failed", "response.incomplete", "error":
+						// An upstream that already speaks Responses: surface its
+						// failure rather than inventing success.
+						terminal, failed = true, true
+					}
+					if len(probe.Error) > 0 && string(probe.Error) != "null" {
+						terminal, failed = true, true
+					}
+					for _, c := range probe.Choices {
+						if c.Finish != nil {
+							sawFinish = true
+						}
 					}
 				}
 			}
-			if onUsage != nil && bytes.Contains(data, usageMarker) {
-				if in, out, cache, known := usageOf(data); known {
-					onUsage(in, out, cache)
+			var uIn, uOut, uCache uint64
+			usageParsed, uKnown := false, false
+			if bytes.Contains(data, usageMarker) {
+				usageParsed = true
+				uIn, uOut, uCache, uKnown = usageOf(data)
+				if uKnown && onUsage != nil {
+					onUsage(uIn, uOut, uCache)
 				}
 			}
 			if !terminal {
-				if err := state.ingestChunk(w, data); err != nil {
+				if err := state.ingestChunkWithUsage(w, data, usageParsed, uIn, uOut, uCache, uKnown); err != nil {
 					return err
 				}
 			}
 		}
+		firstChunk := false
 		if onFirst != nil {
 			onFirst()
 			onFirst = nil
+			firstChunk = true
 		}
-		if err := flush(); err != nil {
-			return err
+		if firstChunk || terminal || br.Buffered() == 0 || len(state.outBuf) >= sseCoalesceFlushBytes {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 		if state.started {
 			if err := maybePing(); err != nil {
+				var ce *streamClientError
+				if errors.As(err, &ce) {
+					return err
+				}
 				return &streamClientError{err}
 			}
 		}
@@ -505,9 +624,6 @@ func streamCopyResponses(w http.ResponseWriter, src io.Reader, model string, onU
 			}
 			return flush()
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
 	}
 	// The upstream closed without [DONE] or a terminal event. A finish_reason
 	// alone is not proof the body completed, so never claim success: emit

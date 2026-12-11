@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"sync"
 )
 
 type mediaResponse struct {
@@ -30,7 +31,66 @@ type MediaTokenBreakdown struct {
 
 // The response scanner discards media strings and vectors as it validates
 // them. Unlike decoding RawMessages/Token, memory does not grow with base64.
+var mediaReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 32<<10)
+	},
+}
+
 type mediaJSON struct{ r *bufio.Reader }
+
+func (p *mediaJSON) skipString() error {
+	for {
+		n := p.r.Buffered()
+		if n == 0 {
+			if _, err := p.r.Peek(1); err != nil && p.r.Buffered() == 0 {
+				return err
+			}
+			n = p.r.Buffered()
+		}
+		buf, _ := p.r.Peek(n)
+		i := scanPlainASCIIJSONString(buf, 0)
+		for i < len(buf) {
+			c := buf[i]
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			break
+		}
+		if i == len(buf) {
+			_, _ = p.r.Discard(i)
+			continue
+		}
+		c := buf[i]
+		_, _ = p.r.Discard(i + 1)
+		if c == '"' {
+			return nil
+		}
+		if c < 32 {
+			return errors.New("invalid JSON string")
+		}
+		esc, err := p.r.ReadByte()
+		if err != nil {
+			return err
+		}
+		switch esc {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'u':
+			for range 4 {
+				h, err := p.r.ReadByte()
+				if err != nil {
+					return err
+				}
+				if !isJSONHex(h) {
+					return errors.New("invalid JSON escape")
+				}
+			}
+		default:
+			return errors.New("invalid JSON escape")
+		}
+	}
+}
 
 func (p *mediaJSON) peek() (byte, error) {
 	for {
@@ -58,6 +118,9 @@ func (p *mediaJSON) take(want byte) error {
 func (p *mediaJSON) str(capture bool) (string, error) {
 	if e := p.take('"'); e != nil {
 		return "", e
+	}
+	if !capture {
+		return "", p.skipString()
 	}
 	var out bytes.Buffer
 	for {
@@ -222,7 +285,13 @@ func (p *mediaJSON) object(depth int, field func(string) error) error {
 
 func readMediaResponse(r io.Reader, operation string) (mediaResponse, error) {
 	var result mediaResponse
-	p := mediaJSON{bufio.NewReaderSize(r, 32<<10)}
+	br := mediaReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		mediaReaderPool.Put(br)
+	}()
+	p := mediaJSON{br}
 	var usage json.RawMessage
 	seen := map[string]bool{}
 	items := 0

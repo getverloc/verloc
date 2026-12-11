@@ -153,7 +153,7 @@ func TestMediaUploadLimitAndCancellation(t *testing.T) {
 		if w.Code != 413 {
 			t.Fatalf("status=%d", w.Code)
 		}
-		if s.active != 0 {
+		if s.admissionActive() != 0 {
 			t.Fatal("admission leaked")
 		}
 	})
@@ -180,7 +180,7 @@ func TestMediaUploadLimitAndCancellation(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.handleImageGenerations(w, req)
 			r := runtimeRecord(t, s)
-			if r.OK || calls.Load() != 1 || s.active != 0 || len(r.AttemptLog) != 1 {
+			if r.OK || calls.Load() != 1 || s.admissionActive() != 0 || len(r.AttemptLog) != 1 {
 				t.Fatalf("status=%d calls=%d record=%+v", w.Code, calls.Load(), r)
 			}
 			if mode == "canceled" && r.Outcome != "canceled" {

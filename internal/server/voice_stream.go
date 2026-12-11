@@ -52,7 +52,7 @@ func streamBinaryAudio(w http.ResponseWriter, rc *http.ResponseController, resp 
 	for {
 		n, err := idle.Read(chunk)
 		if n > 0 {
-			first = append(first, chunk[:n]...)
+			first = chunk[:n]
 			if err == io.EOF {
 				if resp.ContentLength > 0 && int64(len(first)) < resp.ContentLength {
 					res.upstreamErr = true
@@ -76,7 +76,8 @@ func streamBinaryAudio(w http.ResponseWriter, rc *http.ResponseController, resp 
 	w.Header().Del("Content-Length")
 	w.Header().Set("X-Request-ID", requestID)
 	w.WriteHeader(http.StatusOK)
-	if err := writeChunk(w, rc, idleTimeout, first); err != nil {
+	cw := binaryChunkWriter{w: w, rc: rc, idle: idleTimeout}
+	if err := cw.write(first); err != nil {
 		res.clientErr = true
 		return res
 	}
@@ -87,7 +88,7 @@ func streamBinaryAudio(w http.ResponseWriter, rc *http.ResponseController, resp 
 	for {
 		n, err := idle.Read(chunk)
 		if n > 0 {
-			if werr := writeChunk(w, rc, idleTimeout, chunk[:n]); werr != nil {
+			if werr := cw.write(chunk[:n]); werr != nil {
 				res.clientErr = true
 				return res
 			}
@@ -108,13 +109,38 @@ func streamBinaryAudio(w http.ResponseWriter, rc *http.ResponseController, resp 
 	}
 }
 
-func writeChunk(w http.ResponseWriter, rc *http.ResponseController, idle time.Duration, p []byte) error {
-	_ = rc.SetWriteDeadline(time.Now().Add(idle))
-	if _, err := w.Write(p); err != nil {
+type binaryChunkWriter struct {
+	w            http.ResponseWriter
+	rc           *http.ResponseController
+	idle         time.Duration
+	lastDeadline time.Time
+	noDeadline   bool
+	noFlush      bool
+}
+
+func (c *binaryChunkWriter) write(p []byte) error {
+	if !c.noDeadline && c.idle > 0 {
+		now := time.Now()
+		step := min(c.idle/4, time.Second)
+		if c.lastDeadline.IsZero() || now.Sub(c.lastDeadline) >= step {
+			if err := c.rc.SetWriteDeadline(now.Add(c.idle)); errors.Is(err, http.ErrNotSupported) {
+				c.noDeadline = true
+			} else {
+				c.lastDeadline = now
+			}
+		}
+	}
+	if _, err := c.w.Write(p); err != nil {
 		return err
 	}
-	if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
-		return ferr
+	if !c.noFlush {
+		if ferr := c.rc.Flush(); ferr != nil {
+			if errors.Is(ferr, http.ErrNotSupported) {
+				c.noFlush = true
+			} else {
+				return ferr
+			}
+		}
 	}
 	return nil
 }

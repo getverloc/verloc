@@ -2,7 +2,7 @@ package server
 
 import (
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -65,8 +65,10 @@ type metricSet struct {
 	costBits  atomic.Uint64 // float64 bits, USD (session scope)
 	hist      [len(latBuckets) + 1]atomic.Uint64
 	hotStatus [len(hotStatusCodes)]atomic.Uint64
-	mu        sync.Mutex
-	status    map[int]uint64
+	hasRareStatus atomic.Bool
+	dirty         atomic.Bool
+	mu            sync.Mutex
+	status        map[int]uint64
 	// Delta counters, drained by DrainDelta for the 3s ticker. The ticker
 	// diffs cumulative counters today, which forces a full Snapshot (with its
 	// map-of-any allocations) twice per tick just to subtract numbers.
@@ -79,7 +81,7 @@ type metricSet struct {
 	dCostBits atomic.Uint64
 }
 
-func newMetricSet() *metricSet { return &metricSet{status: map[int]uint64{}} }
+func newMetricSet() *metricSet { return &metricSet{} }
 
 func (m *metricSet) addCost(c float64) {
 	if c <= 0 {
@@ -102,6 +104,9 @@ func (m *metricSet) addDeltaCost(c float64) {
 	for {
 		old := m.dCostBits.Load()
 		if m.dCostBits.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+c)) {
+			if !m.dirty.Load() {
+				m.dirty.Store(true)
+			}
 			return
 		}
 	}
@@ -112,10 +117,30 @@ func (m *metricSet) addDeltaCost(c float64) {
 // acceptable for a 3s tick (the value appears in one tick or the next, never
 // lost) and avoids serializing the request path behind a mutex.
 func (m *metricSet) drainDelta() setDelta {
-	d := setDelta{
-		Req: m.dReq.Swap(0), Err: m.dErr.Swap(0), Failover: m.dFailover.Swap(0),
-		TokIn: m.dTokIn.Swap(0), TokOut: m.dTokOut.Swap(0), TokCache: m.dTokCache.Swap(0),
-		Cost: math.Float64frombits(m.dCostBits.Swap(0)),
+	if !m.dirty.Load() || !m.dirty.Swap(false) {
+		return setDelta{}
+	}
+	var d setDelta
+	if m.dReq.Load() != 0 {
+		d.Req = m.dReq.Swap(0)
+	}
+	if m.dErr.Load() != 0 {
+		d.Err = m.dErr.Swap(0)
+	}
+	if m.dFailover.Load() != 0 {
+		d.Failover = m.dFailover.Swap(0)
+	}
+	if m.dTokIn.Load() != 0 {
+		d.TokIn = m.dTokIn.Swap(0)
+	}
+	if m.dTokOut.Load() != 0 {
+		d.TokOut = m.dTokOut.Swap(0)
+	}
+	if m.dTokCache.Load() != 0 {
+		d.TokCache = m.dTokCache.Swap(0)
+	}
+	if m.dCostBits.Load() != 0 {
+		d.Cost = math.Float64frombits(m.dCostBits.Swap(0))
 	}
 	return d
 }
@@ -140,17 +165,22 @@ type TickDelta struct {
 // per-set status/histogram copies, no JSON-typed intermediate.
 func (mt *Metrics) DrainDelta() TickDelta {
 	mt.mu.RLock()
-	models := make(map[string]setDelta, len(mt.models))
-	backends := make(map[string]setDelta, len(mt.backends))
+	var models, backends map[string]setDelta
 	for k, v := range mt.models {
 		d := v.drainDelta()
 		if d.Req > 0 || d.TokIn > 0 || d.TokOut > 0 || d.Err > 0 || d.Cost > 0 || d.Failover > 0 {
+			if models == nil {
+				models = make(map[string]setDelta, len(mt.models))
+			}
 			models[k] = d
 		}
 	}
 	for k, v := range mt.backends {
 		d := v.drainDelta()
 		if d.Req > 0 || d.TokIn > 0 || d.TokOut > 0 || d.Err > 0 || d.Cost > 0 || d.Failover > 0 {
+			if backends == nil {
+				backends = make(map[string]setDelta, len(mt.backends))
+			}
 			backends[k] = d
 		}
 	}
@@ -213,8 +243,19 @@ func (m *metricSet) add(reqs, okc, errc uint64, stream bool, tin, tout, tcache, 
 			m.hotStatus[idx].Add(1)
 		} else {
 			m.mu.Lock()
+			if m.status == nil {
+				m.status = make(map[int]uint64, 2)
+			}
 			m.status[status]++
 			m.mu.Unlock()
+			if !m.hasRareStatus.Load() {
+				m.hasRareStatus.Store(true)
+			}
+		}
+	}
+	if (reqs|errc|tin|tout|tcache) != 0 || failover {
+		if !m.dirty.Load() {
+			m.dirty.Store(true)
 		}
 	}
 }
@@ -238,18 +279,34 @@ func (m *metricSet) histPercentile(p int) float64 {
 }
 
 func (m *metricSet) snap() map[string]any {
-	m.mu.Lock()
-	st := make(map[string]uint64, len(m.status)+4)
-	for k, v := range m.status {
-		st[strconv.Itoa(k)] = v
-	}
-	m.mu.Unlock()
+	var hot [len(hotStatusCodes)]uint64
+	hotNonZero := 0
 	for i := range m.hotStatus {
 		if v := m.hotStatus[i].Load(); v > 0 {
-			st[hotStatusLabels[i]] += v
+			hot[i] = v
+			hotNonZero++
 		}
 	}
-	n := m.ok.Load() + m.err.Load()
+	var st map[string]uint64
+	if m.hasRareStatus.Load() {
+		m.mu.Lock()
+		st = make(map[string]uint64, len(m.status)+hotNonZero)
+		for k, v := range m.status {
+			st[strconv.Itoa(k)] = v
+		}
+		m.mu.Unlock()
+	} else {
+		st = make(map[string]uint64, hotNonZero)
+	}
+	if hotNonZero > 0 {
+		for i, v := range hot {
+			if v > 0 {
+				st[hotStatusLabels[i]] += v
+			}
+		}
+	}
+	okc, errc := m.ok.Load(), m.err.Load()
+	n := okc + errc
 	var avg float64
 	if n > 0 {
 		avg = float64(m.latSumNs.Load()) / float64(n) / 1e6
@@ -258,22 +315,23 @@ func (m *metricSet) snap() map[string]any {
 	if tn := m.ttftN.Load(); tn > 0 {
 		ttftAvg = float64(m.ttftSum.Load()) / float64(tn) / 1e6
 	}
-	hist := make([]uint64, len(latBuckets)+1)
+	var counts [len(latBuckets) + 1]uint64
 	for i := range m.hist {
-		hist[i] = m.hist[i].Load()
+		counts[i] = m.hist[i].Load()
 	}
+	hist := counts[:]
 	return map[string]any{
 		"requests":    m.requests.Load(),
-		"ok":          m.ok.Load(),
-		"err":         m.err.Load(),
+		"ok":          okc,
+		"err":         errc,
 		"stream":      m.stream.Load(),
 		"tok_in":      m.tokIn.Load(),
 		"tok_out":     m.tokOut.Load(),
 		"tok_cache":   m.tokCache.Load(),
 		"lat_avg_ms":  avg,
-		"lat_p50_ms":  m.histPercentile(50),
-		"lat_p95_ms":  m.histPercentile(95),
-		"lat_p99_ms":  m.histPercentile(99),
+		"lat_p50_ms":  histogramPercentile(counts, 50),
+		"lat_p95_ms":  histogramPercentile(counts, 95),
+		"lat_p99_ms":  histogramPercentile(counts, 99),
 		"ttft_avg_ms": ttftAvg,
 		"cost":        m.cost(),
 		"failover":    m.failover.Load(),
@@ -415,25 +473,38 @@ func (mt *Metrics) DrainTick() tickAgg {
 	return t
 }
 
+var recentScratchPool = sync.Pool{
+	New: func() any {
+		s := make([]float64, 0, 2000)
+		return &s
+	},
+}
+
 func (mt *Metrics) percentiles() (p50, p95, p99 float64) {
+	ptr := recentScratchPool.Get().(*[]float64)
 	mt.rMu.Lock()
-	cap := len(mt.recent)
-	var cp []float64
-	if mt.filled < cap {
-		cp = make([]float64, mt.filled)
-		copy(cp, mt.recent[:mt.filled])
+	n := min(mt.filled, len(mt.recent))
+	buf := *ptr
+	if cap(buf) < n {
+		buf = make([]float64, n)
 	} else {
-		cp = make([]float64, cap)
-		copy(cp, mt.recent)
+		buf = buf[:n]
 	}
+	copy(buf, mt.recent[:n])
 	mt.rMu.Unlock()
-	if len(cp) == 0 {
+	if n == 0 {
+		*ptr = buf[:0]
+		recentScratchPool.Put(ptr)
 		return 0, 0, 0
 	}
-	sort.Float64s(cp)
-	p50 = cp[pct(len(cp), 50)]
-	p95 = cp[pct(len(cp), 95)]
-	p99 = cp[pct(len(cp), 99)]
+	slices.Sort(buf)
+	p50 = buf[pct(n, 50)]
+	p95 = buf[pct(n, 95)]
+	p99 = buf[pct(n, 99)]
+	if cap(buf) <= 8192 {
+		*ptr = buf[:0]
+		recentScratchPool.Put(ptr)
+	}
 	return
 }
 
@@ -446,40 +517,43 @@ func pct(n, p int) int {
 }
 
 func sumSnaps(in map[string]any) map[string]any {
-	out := map[string]any{
-		"requests": uint64(0), "ok": uint64(0), "err": uint64(0),
-		"stream": uint64(0), "tok_in": uint64(0), "tok_out": uint64(0),
-		"tok_cache": uint64(0), "lat_avg_ms": float64(0), "failover": uint64(0),
-		"status": map[string]uint64{},
-	}
+	var reqs, okc, errc, stream, tokIn, tokOut, tokCache, failover, n uint64
 	var latSum float64
-	var n uint64
+	agg := map[string]uint64{}
 	for _, v := range in {
 		s, _ := v.(map[string]any)
 		if s == nil {
 			continue
 		}
-		out["requests"] = out["requests"].(uint64) + toU64(s["requests"])
-		out["ok"] = out["ok"].(uint64) + toU64(s["ok"])
-		out["err"] = out["err"].(uint64) + toU64(s["err"])
-		out["stream"] = out["stream"].(uint64) + toU64(s["stream"])
-		out["tok_in"] = out["tok_in"].(uint64) + toU64(s["tok_in"])
-		out["tok_out"] = out["tok_out"].(uint64) + toU64(s["tok_out"])
-		out["tok_cache"] = out["tok_cache"].(uint64) + toU64(s["tok_cache"])
-		out["failover"] = out["failover"].(uint64) + toU64(s["failover"])
-		latSum += toF64(s["lat_avg_ms"]) * float64(toU64(s["ok"])+toU64(s["err"]))
-		n += toU64(s["ok"]) + toU64(s["err"])
+		sOK := toU64(s["ok"])
+		sErr := toU64(s["err"])
+		reqs += toU64(s["requests"])
+		okc += sOK
+		errc += sErr
+		stream += toU64(s["stream"])
+		tokIn += toU64(s["tok_in"])
+		tokOut += toU64(s["tok_out"])
+		tokCache += toU64(s["tok_cache"])
+		failover += toU64(s["failover"])
+		sn := sOK + sErr
+		latSum += toF64(s["lat_avg_ms"]) * float64(sn)
+		n += sn
 		if st, ok := s["status"].(map[string]uint64); ok {
-			agg := out["status"].(map[string]uint64)
-			for k, v := range st {
-				agg[k] += v
+			for k, cnt := range st {
+				agg[k] += cnt
 			}
 		}
 	}
+	var latAvg float64
 	if n > 0 {
-		out["lat_avg_ms"] = latSum / float64(n)
+		latAvg = latSum / float64(n)
 	}
-	return out
+	return map[string]any{
+		"requests": reqs, "ok": okc, "err": errc,
+		"stream": stream, "tok_in": tokIn, "tok_out": tokOut,
+		"tok_cache": tokCache, "lat_avg_ms": latAvg, "failover": failover,
+		"status": agg,
+	}
 }
 
 func toU64(v any) uint64 {

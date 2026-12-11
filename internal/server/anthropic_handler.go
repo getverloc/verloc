@@ -61,7 +61,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	})
 	defer stopCancel()
 	defer bodyReader.Close()
-	body, err := io.ReadAll(bodyReader)
+	body, err := readRequestBody(bodyReader, r.ContentLength, limits.MaxBodyBytes)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -91,12 +91,13 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		writeAnthropicError(w, http.StatusNotFound, "unknown or disabled model")
 		return
 	}
+	var scratch []any
 	for _, message := range req.Messages {
 		var err error
 		if message.Role == "system" {
 			_, err = anthropicInlineSystem(message)
 		} else {
-			_, err = anthropicMessageToOpenAI(message)
+			scratch, err = appendAnthropicMessage(scratch[:0], message)
 		}
 		if err != nil {
 			writeAnthropicError(w, http.StatusBadRequest, err.Error())
@@ -125,11 +126,7 @@ type anthropicContext struct {
 // translateRequest converts the inbound Messages body once, before any
 // upstream attempt. Returns an error suitable for an Anthropic-shaped 400.
 func (a *anthropicContext) translateRequest(raw []byte) error {
-	chat, parsed, err := anthropicToOpenAI(raw)
-	if err != nil {
-		return err
-	}
-	encoded, err := json.Marshal(chat)
+	encoded, parsed, err := anthropicToOpenAIJSON(raw)
 	if err != nil {
 		return err
 	}

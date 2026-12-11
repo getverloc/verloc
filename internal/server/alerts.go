@@ -82,11 +82,24 @@ func (t *tickAgg) finalize() {
 // Aggregator keeps a rolling view of per-tick activity: a 24h global tick
 // ring plus per-scope (backend:<name>, model:<id>) minute buckets, lazily
 // created for scopes that have alert rules.
+const aggChunkSize = 64
+
+type aggChunk struct {
+	sum   tickAgg
+	minTS int64
+	maxTS int64
+	dirty bool
+}
+
 type Aggregator struct {
 	mu        sync.Mutex
 	global    []tickAgg // ring buffer
+	chunks    []aggChunk
 	gHead     int
 	gFull     bool
+	monotonic bool
+	hasFed    bool
+	lastTS    int64
 	byScope   map[string]*scopeAgg
 	maxMinute int // minutes retained
 	lastPrune int64
@@ -98,6 +111,8 @@ func NewAggregator(capTicks, maxMinute int) *Aggregator {
 	}
 	return &Aggregator{
 		global:    make([]tickAgg, capTicks),
+		chunks:    make([]aggChunk, (capTicks+aggChunkSize-1)/aggChunkSize),
+		monotonic: true,
 		byScope:   map[string]*scopeAgg{},
 		maxMinute: maxMinute,
 	}
@@ -138,8 +153,17 @@ func (a *Aggregator) minute(s *scopeAgg, minute int64, t tickAgg) {
 func (a *Aggregator) Feed(t tickAgg, models, backends map[string]tickAgg) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.global[a.gHead] = t
-	a.gHead = (a.gHead + 1) % len(a.global)
+	if a.hasFed && t.TS < a.lastTS {
+		a.monotonic = false
+	}
+	a.hasFed = true
+	a.lastTS = t.TS
+	idx := a.gHead
+	a.global[idx] = t
+	if len(a.chunks) > 0 {
+		a.chunks[idx/aggChunkSize].dirty = true
+	}
+	a.gHead = (idx + 1) % len(a.global)
 	if a.gHead == 0 {
 		a.gFull = true
 	}
@@ -174,6 +198,64 @@ func (a *Aggregator) Feed(t tickAgg, models, backends map[string]tickAgg) {
 	}
 }
 
+func (a *Aggregator) rebuildChunk(ci int) {
+	start := ci * aggChunkSize
+	end := min(start+aggChunkSize, len(a.global))
+	if !a.gFull && end > a.gHead {
+		end = a.gHead
+	}
+	var ch aggChunk
+	for i := start; i < end; i++ {
+		t := a.global[i]
+		if t.TS > 0 {
+			if ch.minTS == 0 || t.TS < ch.minTS {
+				ch.minTS = t.TS
+			}
+			if t.TS > ch.maxTS {
+				ch.maxTS = t.TS
+			}
+			ch.sum.add(t)
+		}
+	}
+	a.chunks[ci] = ch
+}
+
+// addRangeBackward folds populated monotonic ring slots in [lo, hi) with
+// TS >= cutoff (and TS > 0), skipping clean whole super-buckets and returning
+// true once timestamps fall below cutoff.
+func (a *Aggregator) addRangeBackward(lo, hi int, cutoff int64, out *tickAgg) bool {
+	n := len(a.global)
+	for pos := hi; pos > lo; {
+		ci := (pos - 1) / aggChunkSize
+		chunkLo := ci * aggChunkSize
+		segLo := max(lo, chunkLo)
+		chunkEnd := min(chunkLo+aggChunkSize, n)
+		if segLo == chunkLo && (pos == chunkEnd || (!a.gFull && pos == a.gHead)) {
+			ch := &a.chunks[ci]
+			if ch.dirty {
+				a.rebuildChunk(ci)
+			}
+			if ch.maxTS == 0 || ch.maxTS < cutoff {
+				return true
+			}
+			if ch.minTS >= cutoff {
+				out.add(ch.sum)
+				pos = segLo
+				continue
+			}
+		}
+		for i := pos - 1; i >= segLo; i-- {
+			t := a.global[i]
+			if t.TS < cutoff || t.TS <= 0 {
+				return true
+			}
+			out.add(t)
+		}
+		pos = segLo
+	}
+	return false
+}
+
 // Sum returns the merged activity over the last `sec` seconds (0 = latest tick).
 func (a *Aggregator) Sum(sec int) tickAgg {
 	a.mu.Lock()
@@ -184,6 +266,14 @@ func (a *Aggregator) Sum(sec int) tickAgg {
 		sec = 1
 	}
 	cutoff := now - int64(sec)*1000
+	if a.monotonic && len(a.chunks) > 0 {
+		done := a.addRangeBackward(0, a.gHead, cutoff, &out)
+		if !done && a.gFull {
+			a.addRangeBackward(a.gHead, len(a.global), cutoff, &out)
+		}
+		out.finalize()
+		return out
+	}
 	if a.gFull {
 		n := len(a.global)
 		for i := 0; i < n; i++ {
@@ -327,20 +417,74 @@ func (e *AlertEngine) Feed(t tickAgg, models, backends map[string]tickAgg) {
 	e.agg.Feed(t, models, backends)
 }
 
-// Eval runs all rules once. keyCooldown returns the current count of keys
-// in cooldown across all backends.
-func (e *AlertEngine) Eval(now time.Time, keyCooldown func() int) {
-	rules := e.Rules()
-	for i := range rules {
-		e.evalRule(&rules[i], now, keyCooldown)
+func metricNeedsGlobalWindow(metric string) bool {
+	switch metric {
+	case "error_rate", "failover_rate", "cost_per_hour", "rps", "tokens_per_hour", "latency_p95", "ttft_p95", "ttft_avg":
+		return true
+	default:
+		return false
 	}
 }
 
-func (e *AlertEngine) evalRule(r *AlertRule, now time.Time, keyCooldown func() int) {
+// Eval runs all rules once. keyCooldown returns the current count of keys
+// in cooldown across all backends.
+func (e *AlertEngine) Eval(now time.Time, keyCooldown func() int) {
+	var stackRules [16]AlertRule
+	e.mu.Lock()
+	var rules []AlertRule
+	if len(e.rules) <= len(stackRules) {
+		rules = stackRules[:len(e.rules)]
+	} else {
+		rules = make([]AlertRule, len(e.rules))
+	}
+	copy(rules, e.rules)
+	e.mu.Unlock()
+
+	var cacheSec [8]int
+	var cacheAgg [8]tickAgg
+	cacheN := 0
+	var overflow map[int]tickAgg
+	for i := range rules {
+		r := &rules[i]
+		var global tickAgg
+		if (r.Scope == "" || r.Scope == "global") && metricNeedsGlobalWindow(r.Metric) {
+			sec := r.WindowSec
+			if sec <= 0 {
+				sec = 1
+			}
+			found := false
+			for j := range cacheN {
+				if cacheSec[j] == sec {
+					global = cacheAgg[j]
+					found = true
+					break
+				}
+			}
+			if !found && overflow != nil {
+				global, found = overflow[sec]
+			}
+			if !found {
+				global = e.agg.Sum(sec)
+				if cacheN < len(cacheSec) {
+					cacheSec[cacheN] = sec
+					cacheAgg[cacheN] = global
+					cacheN++
+				} else {
+					if overflow == nil {
+						overflow = make(map[int]tickAgg)
+					}
+					overflow[sec] = global
+				}
+			}
+		}
+		e.evalRule(r, global, now, keyCooldown)
+	}
+}
+
+func (e *AlertEngine) evalRule(r *AlertRule, t tickAgg, now time.Time, keyCooldown func() int) {
 	var value float64
 
 	if r.Scope == "" || r.Scope == "global" {
-		t := e.agg.Sum(r.WindowSec)
 		switch r.Metric {
 		case "telemetry_errors":
 			value = e.telemetryErrorDelta()
@@ -348,6 +492,8 @@ func (e *AlertEngine) evalRule(r *AlertRule, now time.Time, keyCooldown func() i
 			if e.store != nil {
 				value = float64(e.store.Telemetry().Queued)
 			}
+		case "keys_in_cooldown":
+			value = float64(keyCooldown())
 		case "error_rate":
 			if t.Req > 0 {
 				value = float64(t.Err) / float64(t.Req) * 100
@@ -376,8 +522,6 @@ func (e *AlertEngine) evalRule(r *AlertRule, now time.Time, keyCooldown func() i
 			if t.TTFTN > 0 {
 				value = t.TTFTAvgMs()
 			}
-		case "keys_in_cooldown":
-			value = float64(keyCooldown())
 		}
 	} else {
 		t, has := e.agg.SumScope(r.Scope, r.WindowSec)

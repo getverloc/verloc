@@ -35,21 +35,27 @@ func (s *Server) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reques
 
 func parseVoiceRequest(operation string, raw []byte, contentType string) (voiceRequest, error) {
 	req := voiceRequest{raw: raw, contentType: contentType}
-	if strings.TrimSpace(contentType) == "" {
-		contentType = "application/json"
-	}
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		return req, errors.New("invalid content type")
-	}
 	if operation == "transcription" {
+		if strings.TrimSpace(contentType) == "" {
+			return req, errors.New("transcriptions require multipart/form-data")
+		}
+		mediaType, params, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			return req, errors.New("invalid content type")
+		}
 		if mediaType != "multipart/form-data" {
 			return req, errors.New("transcriptions require multipart/form-data")
 		}
-		return parseVoiceMultipart(raw, contentType)
+		return parseVoiceMultipartWithBoundary(raw, contentType, params["boundary"])
 	}
-	if mediaType != "application/json" {
-		return req, errors.New("speech requires application/json")
+	if contentType != "" && contentType != "application/json" && strings.TrimSpace(contentType) != "" {
+		mediaType, _, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			return req, errors.New("invalid content type")
+		}
+		if mediaType != "application/json" {
+			return req, errors.New("speech requires application/json")
+		}
 	}
 	var body struct {
 		Model          string   `json:"model"`
@@ -72,13 +78,20 @@ func parseVoiceRequest(operation string, raw []byte, contentType string) (voiceR
 }
 
 func parseVoiceMultipart(raw []byte, contentType string) (voiceRequest, error) {
-	req := voiceRequest{raw: raw, contentType: contentType}
 	_, params, err := mime.ParseMediaType(contentType)
-	if err != nil || params["boundary"] == "" {
+	if err != nil {
+		return voiceRequest{raw: raw, contentType: contentType}, errors.New("invalid multipart content type")
+	}
+	return parseVoiceMultipartWithBoundary(raw, contentType, params["boundary"])
+}
+
+func parseVoiceMultipartWithBoundary(raw []byte, contentType, boundary string) (voiceRequest, error) {
+	req := voiceRequest{raw: raw, contentType: contentType}
+	if boundary == "" {
 		return req, errors.New("invalid multipart content type")
 	}
-	mr := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
-	seen := map[string]bool{}
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
+	var seen uint8
 	parts := 0
 	for {
 		p, e := mr.NextRawPart()
@@ -96,12 +109,20 @@ func parseVoiceMultipart(raw []byte, contentType string) (voiceRequest, error) {
 		if name == "" {
 			return req, errors.New("multipart field name required")
 		}
+		var bit uint8
 		switch name {
-		case "model", "language", "response_format":
-			if seen[name] || p.FileName() != "" {
+		case "model":
+			bit = 1 << 0
+		case "language":
+			bit = 1 << 1
+		case "response_format":
+			bit = 1 << 2
+		}
+		if bit != 0 {
+			if seen&bit != 0 || p.FileName() != "" {
 				return req, errors.New("duplicate or invalid multipart metadata")
 			}
-			seen[name] = true
+			seen |= bit
 			b, e := io.ReadAll(io.LimitReader(p, 1025))
 			if e != nil || len(b) > 1024 {
 				return req, errors.New("multipart metadata too large")
@@ -115,10 +136,8 @@ func parseVoiceMultipart(raw []byte, contentType string) (voiceRequest, error) {
 			case "response_format":
 				req.responseFormat = v
 			}
-		default:
-			if _, e = io.Copy(io.Discard, p); e != nil {
-				return req, errors.New("malformed multipart body")
-			}
+		} else if _, e = io.Copy(io.Discard, p); e != nil {
+			return req, errors.New("malformed multipart body")
 		}
 	}
 	if req.model == "" {
@@ -142,7 +161,10 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 	rt := s.runtime()
 	limits := rt.cfg.Limits
 	limits.applyDefaults()
-	endpoint := "/audio/" + map[string]string{"speech": "speech", "transcription": "transcriptions"}[operation]
+	endpoint := "/audio/transcriptions"
+	if operation == "speech" {
+		endpoint = "/audio/speech"
+	}
 	id := randomUUID()
 	w.Header().Set("X-Request-ID", id)
 	rec := ReqRecord{TS: nowMs(), ID: id, IP: clientIP(r), UA: truncate(r.Header.Get("User-Agent"), 60),
@@ -243,7 +265,7 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 	controller := http.NewResponseController(tw.ResponseWriter)
 	_ = controller.SetReadDeadline(time.Now().Add(time.Duration(limits.QueueTimeoutSeconds) * time.Second))
 	r.Body = http.MaxBytesReader(tw.ResponseWriter, r.Body, limits.MaxAudioBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readRequestBody(r.Body, r.ContentLength, limits.MaxAudioBodyBytes)
 	_ = r.Body.Close()
 	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -386,7 +408,7 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 				}
 			}
 			if !b.noAuth {
-				req.Header.Set(b.authHeader, fmt.Sprintf(b.authFormat, ks.Key))
+				b.setAuthHeader(req.Header, ks.Key)
 			}
 			attempt := RequestAttempt{Backend: b.name, Upstream: target.Upstream, Outcome: "upstream_error"}
 			finishAttempt := func(status int, outcome string) {
@@ -505,7 +527,7 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 			// before anything is written to the client.
 			idle := newIdleReader(resp.Body, idleTimeout, cancel)
 			absTimer := time.AfterFunc(maxPost200Duration, cancel)
-			sb, rerr := readSpillBody(io.LimitReader(idle, maxNonStreamBody+1))
+			sb, rerr := readSpillBodyWithHint(io.LimitReader(idle, maxNonStreamBody+1), resp.ContentLength)
 			absTimer.Stop()
 			_ = idle.Close()
 			cancel()
@@ -515,8 +537,8 @@ func (s *Server) forwardVoice(w http.ResponseWriter, r *http.Request, operation 
 			var out []byte
 			var audioSeconds *float64
 			if rerr == nil {
-				body := make([]byte, sb.size)
-				_, rerr = io.ReadFull(sb.reader(), body)
+				var body []byte
+				body, rerr = sb.bytes()
 				if rerr == nil {
 					out, audioSeconds, rerr = adapter.decodeTranscription(body, voice.responseFormat)
 				}

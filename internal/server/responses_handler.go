@@ -39,7 +39,7 @@ func (r *responsesContext) translateRequest(raw []byte) error {
 	if parsed.Model == "" {
 		return errMissingModel
 	}
-	encoded, err := marshalNoEscape(chat)
+	encoded, err := marshalNoEscape(&chat, len(raw))
 	if err != nil {
 		return err
 	}
@@ -78,8 +78,11 @@ func writeResponsesError(w http.ResponseWriter, status int, message string) {
 
 // marshalNoEscape encodes a translated body without HTML escaping, so model
 // names and tool schemas round-trip byte-for-byte.
-func marshalNoEscape(body map[string]any) ([]byte, error) {
+func marshalNoEscape(body any, hint int) ([]byte, error) {
 	var buf bytes.Buffer
+	if hint > 0 {
+		buf.Grow(hint)
+	}
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(body); err != nil {

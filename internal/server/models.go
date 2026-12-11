@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -90,22 +91,45 @@ type pricingPer1M struct {
 	Fields              []string `json:"-"`
 }
 
+type partialPricingPer1M struct {
+	Input               *float64 `json:"input,omitempty"`
+	Output              *float64 `json:"output,omitempty"`
+	CacheRead           *float64 `json:"cache_read,omitempty"`
+	Currency            string   `json:"currency"`
+	Per                 string   `json:"per"`
+	InputTiers          []any    `json:"input_tiers,omitempty"`
+	OutputTiers         []any    `json:"output_tiers,omitempty"`
+	InputCacheReadTiers []any    `json:"input_cache_read_tiers,omitempty"`
+	WebSearch           float64  `json:"web_search,omitempty"`
+}
+
 func (p pricingPer1M) MarshalJSON() ([]byte, error) {
-	type fields pricingPer1M
-	b, err := json.Marshal(fields(p))
-	if err != nil || p.Fields == nil {
-		return b, err
+	if p.Fields == nil {
+		type fields pricingPer1M
+		return json.Marshal(fields(p))
 	}
-	var out map[string]json.RawMessage
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
+	out := partialPricingPer1M{
+		Currency:            p.Currency,
+		Per:                 p.Per,
+		InputTiers:          p.InputTiers,
+		OutputTiers:         p.OutputTiers,
+		InputCacheReadTiers: p.InputCacheReadTiers,
+		WebSearch:           p.WebSearch,
 	}
-	for _, key := range []string{"input", "output", "cache_read"} {
-		if !slices.Contains(p.Fields, key) {
-			delete(out, key)
+	for _, key := range p.Fields {
+		switch key {
+		case "input":
+			v := p.Input
+			out.Input = &v
+		case "output":
+			v := p.Output
+			out.Output = &v
+		case "cache_read":
+			v := p.CacheRead
+			out.CacheRead = &v
 		}
 	}
-	return json.Marshal(out)
+	return json.Marshal(&out)
 }
 
 func modelPriceFieldKnown(meta *ModelMeta, field string) bool {
@@ -115,8 +139,14 @@ func modelPriceFieldKnown(meta *ModelMeta, field string) bool {
 	return meta.PricingKnown == nil || *meta.PricingKnown
 }
 
+type catalogSnapshot struct {
+	byID        map[string]*modelInfo
+	pricingCopy map[string]pricingPer1M
+}
+
 type modelCatalog struct {
 	mu       sync.RWMutex
+	snap     atomic.Pointer[catalogSnapshot]
 	embedded []modelInfo           // immutable seed from models.json
 	all      []modelInfo           // embedded + runtime overlays
 	byID     map[string]*modelInfo // keyed by verloc model id
@@ -138,6 +168,7 @@ var catalog = func() *modelCatalog {
 		log.Fatalf("models.json: %v", err)
 	}
 	c.rebuildLocked()
+	c.publishLocked()
 	log.Printf("loaded model catalog: %d models", len(c.all))
 	return c
 }()
@@ -171,19 +202,30 @@ func (c *modelCatalog) refreshPricingCopyLocked() {
 	}
 }
 
+// publishLocked exposes the finished immutable maps for lock-free reads.
+// Caller holds c.mu (write) and must not mutate c.all, c.byID, or c.pricingCopy
+// after publishing.
+func (c *modelCatalog) publishLocked() {
+	c.snap.Store(&catalogSnapshot{byID: c.byID, pricingCopy: c.pricingCopy})
+}
+
 func (c *modelCatalog) Lookup(id string) *modelInfo {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.byID[id]
+	s := c.snap.Load()
+	if s == nil {
+		return nil
+	}
+	return s.byID[id]
 }
 
 // PricingMap returns the catalog's shared pricing table. Callers must not
 // mutate it (the dashboard only marshals it); it is rebuilt atomically
 // with the catalog on every SyncFromConfig.
 func (c *modelCatalog) PricingMap() map[string]pricingPer1M {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.pricingCopy
+	s := c.snap.Load()
+	if s == nil {
+		return nil
+	}
+	return s.pricingCopy
 }
 
 // SyncFromConfig rebuilds the catalog from the embedded seed plus model_meta.
@@ -193,6 +235,7 @@ func (c *modelCatalog) SyncFromConfig(cfg *Config) {
 	c.rebuildLocked()
 	c.overlay = map[string]bool{}
 	if cfg == nil {
+		c.publishLocked()
 		return
 	}
 	// Append ids that are not in the embedded seed first, then overlay. Appending
@@ -249,6 +292,7 @@ func (c *modelCatalog) SyncFromConfig(cfg *Config) {
 		}
 	}
 	c.refreshPricingCopyLocked()
+	c.publishLocked()
 }
 
 func metaToModelInfo(id string, meta *ModelMeta, mapVal string) modelInfo {

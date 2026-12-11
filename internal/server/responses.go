@@ -77,6 +77,46 @@ type responsesInputItem struct {
 	Output json.RawMessage `json:"output"`
 }
 
+type openAIResponsesToolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+type openAIResponsesTool struct {
+	Type     string                 `json:"type"`
+	Function openAIResponsesToolDef `json:"function"`
+}
+
+type openAIJSONSchemaFormat struct {
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
+	Strict *bool           `json:"strict,omitempty"`
+}
+
+type openAIResponseFormat struct {
+	Type       string                  `json:"type"`
+	JSONSchema *openAIJSONSchemaFormat `json:"json_schema,omitempty"`
+}
+
+type openAIResponsesChatReq struct {
+	Model             string                `json:"model"`
+	Messages          []openAIChatMsg       `json:"messages"`
+	Stream            bool                  `json:"stream,omitempty"`
+	StreamOptions     *openAIChatStreamOpts `json:"stream_options,omitempty"`
+	MaxTokens         *uint64               `json:"max_tokens,omitempty"`
+	Temperature       *float64              `json:"temperature,omitempty"`
+	TopP              *float64              `json:"top_p,omitempty"`
+	ParallelToolCalls *bool                 `json:"parallel_tool_calls,omitempty"`
+	Tools             []openAIResponsesTool `json:"tools,omitempty"`
+	ToolChoice        any                   `json:"tool_choice,omitempty"`
+	ResponseFormat    *openAIResponseFormat `json:"response_format,omitempty"`
+	ReasoningEffort   string                `json:"reasoning_effort,omitempty"`
+}
+
+var responseFormatJSONObject = &openAIResponseFormat{Type: "json_object"}
+
 // hostToolTypes are Responses tool types the gateway cannot emulate over a
 // chat backend. Silently dropping them would return a plausible answer with
 // no evidence the tool never ran, so they are rejected by name.
@@ -103,10 +143,10 @@ var hostToolTypes = map[string]bool{
 // continuation: answering them statelessly returns a confident reply that
 // silently lost the transcript. That must be an error naming the field.
 func responsesUnsupported(req *responsesRequest) error {
-	if raw := req.PreviousResponseID; len(raw) > 0 && string(raw) != "null" {
+	if !isJSONNullOrEmpty(req.PreviousResponseID) {
 		return errors.New("previous_response_id is not supported: the gateway keeps no response state; send the full conversation in input")
 	}
-	if raw := req.Conversation; len(raw) > 0 && string(raw) != "null" {
+	if !isJSONNullOrEmpty(req.Conversation) {
 		return errors.New("conversation is not supported: the gateway keeps no response state; send the full conversation in input")
 	}
 	if req.N != nil && *req.N > 1 {
@@ -120,109 +160,141 @@ func responsesUnsupported(req *responsesRequest) error {
 	return nil
 }
 
-// responsesToOpenAI converts a Responses request body into a chat-completions
-// body plus the parsed request (for admission accounting).
-func responsesToOpenAI(raw []byte) (map[string]any, *responsesRequest, error) {
+// responsesToOpenAI converts a Responses request body into a typed
+// chat-completions request struct plus the parsed request (for accounting).
+func responsesToOpenAI(raw []byte) (openAIResponsesChatReq, *responsesRequest, error) {
 	var req responsesRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, nil, errors.New("invalid request JSON")
+		return openAIResponsesChatReq{}, nil, errors.New("invalid request JSON")
 	}
 	if err := responsesUnsupported(&req); err != nil {
-		return nil, nil, err
+		return openAIResponsesChatReq{}, nil, err
 	}
-	messages, err := responsesMessages(&req)
+	messages, hasUser, err := responsesMessages(&req)
 	if err != nil {
-		return nil, nil, err
+		return openAIResponsesChatReq{}, nil, err
 	}
 	// Instructions alone are not a conversation: require at least one
 	// non-system turn, or the upstream has nothing to answer.
-	hasUser := false
-	for _, m := range messages {
-		if mm, ok := m.(map[string]any); ok && mm["role"] != "system" {
-			hasUser = true
-			break
-		}
-	}
 	if !hasUser {
-		return nil, nil, errors.New("input is required")
+		return openAIResponsesChatReq{}, nil, errors.New("input is required")
 	}
 	// The agent-facing id is carried here and rewritten to the upstream
 	// id by remapBody once a route is selected.
-	body := map[string]any{"model": req.Model, "messages": messages}
+	body := openAIResponsesChatReq{
+		Model:             req.Model,
+		Messages:          messages,
+		MaxTokens:         req.MaxOutput,
+		Temperature:       req.Temperature,
+		TopP:              req.TopP,
+		ParallelToolCalls: req.Parallel,
+	}
 	if req.Stream {
-		body["stream"] = true
+		body.Stream = true
 		// Required for the terminal usage chunk that becomes response.completed.
-		body["stream_options"] = map[string]any{"include_usage": true}
+		body.StreamOptions = streamOptsIncludeUsage
 	}
-	if req.MaxOutput != nil {
-		body["max_tokens"] = *req.MaxOutput
-	}
-	if req.Temperature != nil {
-		body["temperature"] = *req.Temperature
-	}
-	if req.TopP != nil {
-		body["top_p"] = *req.TopP
-	}
-	if req.Parallel != nil {
-		body["parallel_tool_calls"] = *req.Parallel
-	}
-	if tools := responsesTools(&req); len(tools) > 0 {
-		body["tools"] = tools
-		if choice, ok, err := responsesToolChoice(req.ToolChoice); err != nil {
-			return nil, nil, err
-		} else if ok {
-			body["tool_choice"] = choice
+	if len(req.Tools) > 0 {
+		if tools := responsesTools(&req); len(tools) > 0 {
+			body.Tools = tools
+			if choice, ok, err := responsesToolChoice(req.ToolChoice); err != nil {
+				return openAIResponsesChatReq{}, nil, err
+			} else if ok {
+				body.ToolChoice = choice
+			}
 		}
 	}
-	if err := responsesFormatInto(body, req.Text); err != nil {
-		return nil, nil, err
+	format, err := responsesBuildFormat(req.Text)
+	if err != nil {
+		return openAIResponsesChatReq{}, nil, err
 	}
+	body.ResponseFormat = format
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
 		// remapBody drops this on backends that reject it.
-		body["reasoning_effort"] = req.Reasoning.Effort
+		body.ReasoningEffort = req.Reasoning.Effort
 	}
 	return body, &req, nil
 }
 
 // responsesMessages builds the chat message array from instructions plus the
 // input, which may be a bare string or an array of typed items.
-func responsesMessages(req *responsesRequest) ([]any, error) {
-	messages := make([]any, 0, 4)
-	if text, ok, err := responsesInstructions(req.Instructions); err != nil {
-		return nil, err
-	} else if ok {
-		messages = append(messages, map[string]any{"role": "system", "content": text})
+func responsesMessages(req *responsesRequest) ([]openAIChatMsg, bool, error) {
+	instText, hasInst, err := responsesInstructions(req.Instructions)
+	if err != nil {
+		return nil, false, err
 	}
-	raw := strings.TrimSpace(string(req.Input))
-	if raw == "" || raw == "null" {
-		return messages, nil
+	fb := firstJSONByte(req.Input)
+	if fb == 0 || (fb == 'n' && isJSONNullOrEmpty(req.Input)) {
+		if hasInst {
+			return []openAIChatMsg{{Role: "system", Content: instText}}, false, nil
+		}
+		return nil, false, nil
 	}
 	// A bare string is the common shorthand: input: "hello".
-	var inputText string
-	if json.Unmarshal(req.Input, &inputText) == nil {
-		if inputText != "" {
-			messages = append(messages, map[string]any{"role": "user", "content": inputText})
+	if fb == '"' {
+		if inputText, ok := unmarshalJSONString(req.Input); ok {
+			messages := make([]openAIChatMsg, 0, 2)
+			if hasInst {
+				messages = append(messages, openAIChatMsg{Role: "system", Content: instText})
+			}
+			hasUser := false
+			if inputText != "" {
+				messages = append(messages, openAIChatMsg{Role: "user", Content: inputText})
+				hasUser = true
+			}
+			return messages, hasUser, nil
 		}
-		return messages, nil
+	}
+	if fb != '[' {
+		return nil, false, errors.New("input must be a string or an array of items")
 	}
 	var items []responsesInputItem
 	if err := json.Unmarshal(req.Input, &items); err != nil {
-		return nil, errors.New("input must be a string or an array of items")
+		return nil, false, errors.New("input must be a string or an array of items")
 	}
+	extra := 0
+	if hasInst {
+		extra = 1
+	}
+	messages := make([]openAIChatMsg, 0, len(items)+extra)
+	if hasInst {
+		messages = append(messages, openAIChatMsg{Role: "system", Content: instText})
+	}
+	hasUser := false
 	for _, item := range items {
-		produced, err := responsesItemToMessages(item)
+		prevLen := len(messages)
+		messages, err = appendResponsesItem(messages, item)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		messages = append(messages, produced...)
+		if !hasUser {
+			for i := prevLen; i < len(messages); i++ {
+				if messages[i].Role != "system" {
+					hasUser = true
+					break
+				}
+			}
+		}
 	}
-	return messages, nil
+	return messages, hasUser, nil
 }
 
-// responsesItemToMessages converts one input item into zero or more chat
-// messages. A single item can yield one message; the slice return keeps the
-// call site uniform as item types grow.
-func responsesItemToMessages(item responsesInputItem) ([]any, error) {
+func jsonStringOrRawObject(raw json.RawMessage) string {
+	fb := firstJSONByte(raw)
+	if fb == 0 || (fb == 'n' && isJSONNullOrEmpty(raw)) {
+		return "{}"
+	}
+	if fb == '"' {
+		if s, ok := unmarshalJSONString(raw); ok {
+			return s
+		}
+	}
+	return string(raw)
+}
+
+// appendResponsesItem converts one input item into zero or more chat messages
+// appended onto dst.
+func appendResponsesItem(dst []openAIChatMsg, item responsesInputItem) ([]openAIChatMsg, error) {
 	switch item.Type {
 	case "", "message":
 		role := item.Role
@@ -240,106 +312,103 @@ func responsesItemToMessages(item responsesInputItem) ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return []any{map[string]any{"role": role, "content": content}}, nil
+		return append(dst, openAIChatMsg{Role: role, Content: content}), nil
 	case "function_call":
 		// An assistant turn that called a tool. arguments may be a JSON
 		// string or a raw object; chat wants the string form.
-		args := "{}"
-		if len(item.Arguments) > 0 && string(item.Arguments) != "null" {
-			var s string
-			if json.Unmarshal(item.Arguments, &s) == nil {
-				args = s
-			} else {
-				args = string(item.Arguments)
-			}
-		}
-		return []any{map[string]any{
-			"role":    "assistant",
-			"content": nil,
-			"tool_calls": []any{map[string]any{
-				"id":       item.CallID,
-				"type":     "function",
-				"function": map[string]any{"name": item.Name, "arguments": args},
+		args := jsonStringOrRawObject(item.Arguments)
+		return append(dst, openAIChatMsg{
+			Role:    "assistant",
+			Content: nil,
+			ToolCalls: []openAIChatToolCall{{
+				ID:       item.CallID,
+				Type:     "function",
+				Function: openAIChatToolFn{Name: item.Name, Arguments: args},
 			}},
-		}}, nil
+		}), nil
 	case "function_call_output":
-		output := "{}"
-		if len(item.Output) > 0 && string(item.Output) != "null" {
-			var s string
-			if json.Unmarshal(item.Output, &s) == nil {
-				output = s
-			} else {
-				output = string(item.Output)
-			}
-		}
-		return []any{map[string]any{
-			"role":         "tool",
-			"tool_call_id": item.CallID,
-			"content":      output,
-		}}, nil
+		return append(dst, openAIChatMsg{
+			Role:       "tool",
+			ToolCallID: item.CallID,
+			Content:    jsonStringOrRawObject(item.Output),
+		}), nil
 	case "reasoning":
 		// Reasoning items are echoed back when a client replays its own
 		// transcript. Chat has no equivalent slot; the content is already
 		// represented by the surrounding messages.
-		return nil, nil
+		return dst, nil
 	default:
 		return nil, fmt.Errorf("unsupported input item type %q", item.Type)
 	}
+}
+
+type responsesContentPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	ImageURL string `json:"image_url"`
+	FileID   string `json:"file_id"`
+	FileData string `json:"file_data"`
+	Filename string `json:"filename"`
+	Detail   string `json:"detail"`
 }
 
 // responsesContent turns a Responses content value (string or part array) into
 // a chat content value: a plain string when text-only, a part array when any
 // image or file part is present.
 func responsesContent(raw json.RawMessage) (any, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	fb := firstJSONByte(raw)
+	if fb == 0 || (fb == 'n' && isJSONNullOrEmpty(raw)) {
 		return "", nil
 	}
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return text, nil
+	if fb == '"' {
+		if text, ok := unmarshalJSONString(raw); ok {
+			return text, nil
+		}
 	}
-	var parts []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL string `json:"image_url"`
-		FileID   string `json:"file_id"`
-		FileData string `json:"file_data"`
-		Filename string `json:"filename"`
-		Detail   string `json:"detail"`
+	if fb != '[' {
+		return nil, errors.New("input message content must be a string or an array of parts")
 	}
+	var parts []responsesContentPart
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil, errors.New("input message content must be a string or an array of parts")
 	}
-	chatParts := make([]any, 0, len(parts))
+	var chatParts []any
 	hasMedia := false
-	var joined strings.Builder
-	for _, part := range parts {
+	var joined textAccumulator
+	ensureMedia := func(beforeIdx int) {
+		if hasMedia {
+			return
+		}
+		hasMedia = true
+		chatParts = make([]any, 0, len(parts))
+		for j := range beforeIdx {
+			chatParts = append(chatParts, openAITextPart{Type: "text", Text: parts[j].Text})
+		}
+	}
+	for i, part := range parts {
 		switch part.Type {
-		case "", "input_text", "text", "output_text":
-			joined.WriteString(part.Text)
-			chatParts = append(chatParts, map[string]any{"type": "text", "text": part.Text})
-		case "refusal":
-			joined.WriteString(part.Text)
-			chatParts = append(chatParts, map[string]any{"type": "text", "text": part.Text})
+		case "", "input_text", "text", "output_text", "refusal":
+			if hasMedia {
+				chatParts = append(chatParts, openAITextPart{Type: "text", Text: part.Text})
+			} else {
+				joined.add(part.Text)
+			}
 		case "input_image":
-			hasMedia = true
-			image := map[string]any{"url": part.ImageURL}
-			if part.Detail != "" {
-				image["detail"] = part.Detail
-			}
-			chatParts = append(chatParts, map[string]any{"type": "image_url", "image_url": image})
+			ensureMedia(i)
+			chatParts = append(chatParts, openAIImagePart{
+				Type:     "image_url",
+				ImageURL: openAIImageURL{URL: part.ImageURL, Detail: part.Detail},
+			})
 		case "input_file":
-			hasMedia = true
-			url := part.FileID
-			if part.FileData != "" {
-				// Inline base64 data becomes a data URL the upstream can read
-				// without a file-upload round trip it does not support.
-				url = "data:application/octet-stream;base64," + part.FileData
+			ensureMedia(i)
+			fileData := part.FileData
+			if fileData == "" {
+				fileData = strings.TrimPrefix(part.FileID, "data:application/octet-stream;base64,")
 			}
-			chatParts = append(chatParts, map[string]any{
-				"type":    "file",
-				"file":    map[string]any{"file_data": strings.TrimPrefix(url, "data:application/octet-stream;base64,"), "filename": part.Filename},
-				"file_id": part.FileID,
+			chatParts = append(chatParts, openAIFilePart{
+				Type:   "file",
+				File:   openAIFileData{FileData: fileData, Filename: part.Filename},
+				FileID: part.FileID,
 			})
 		default:
 			return nil, fmt.Errorf("unsupported content part type %q", part.Type)
@@ -348,7 +417,7 @@ func responsesContent(raw json.RawMessage) (any, error) {
 	if !hasMedia {
 		// Preserve the plain-string form so backends that only accept a
 		// string content (most of them) see what they expect.
-		return joined.String(), nil
+		return joined.string(), nil
 	}
 	return chatParts, nil
 }
@@ -356,15 +425,17 @@ func responsesContent(raw json.RawMessage) (any, error) {
 // responsesInstructions accepts the Responses "instructions" field, which is a
 // string in practice but can arrive as a content-part array.
 func responsesInstructions(raw json.RawMessage) (string, bool, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	fb := firstJSONByte(raw)
+	if fb == 0 || (fb == 'n' && isJSONNullOrEmpty(raw)) {
 		return "", false, nil
 	}
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		if text == "" {
-			return "", false, nil
+	if fb == '"' {
+		if text, ok := unmarshalJSONString(raw); ok {
+			if text == "" {
+				return "", false, nil
+			}
+			return text, true, nil
 		}
-		return text, true, nil
 	}
 	content, err := responsesContent(raw)
 	if err != nil {
@@ -381,8 +452,8 @@ func responsesInstructions(raw json.RawMessage) (string, bool, error) {
 
 // responsesTools converts internally-tagged Responses function tools to chat's
 // externally-tagged form.
-func responsesTools(req *responsesRequest) []any {
-	out := make([]any, 0, len(req.Tools))
+func responsesTools(req *responsesRequest) []openAIResponsesTool {
+	out := make([]openAIResponsesTool, 0, len(req.Tools))
 	for _, tool := range req.Tools {
 		if tool.Type != "" && tool.Type != "function" {
 			// Hosted tools were rejected earlier; anything else unknown
@@ -392,19 +463,19 @@ func responsesTools(req *responsesRequest) []any {
 		if tool.Name == "" {
 			continue
 		}
-		fn := map[string]any{"name": tool.Name}
-		if tool.Description != "" {
-			fn["description"] = tool.Description
+		params := tool.Parameters
+		if isJSONNullOrEmpty(params) {
+			params = defaultResponsesSchema
 		}
-		if len(tool.Parameters) > 0 && string(tool.Parameters) != "null" {
-			fn["parameters"] = tool.Parameters
-		} else {
-			fn["parameters"] = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		if tool.Strict != nil {
-			fn["strict"] = *tool.Strict
-		}
-		out = append(out, map[string]any{"type": "function", "function": fn})
+		out = append(out, openAIResponsesTool{
+			Type: "function",
+			Function: openAIResponsesToolDef{
+				Name:        tool.Name,
+				Description: tool.Description,
+				Parameters:  params,
+				Strict:      tool.Strict,
+			},
+		})
 	}
 	return out
 }
@@ -412,12 +483,14 @@ func responsesTools(req *responsesRequest) []any {
 // responsesToolChoice maps the Responses tool_choice vocabulary. "required"
 // and "auto"/"none" are shared; a named function nests under "function".
 func responsesToolChoice(raw json.RawMessage) (any, bool, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	fb := firstJSONByte(raw)
+	if fb == 0 || (fb == 'n' && isJSONNullOrEmpty(raw)) {
 		return nil, false, nil
 	}
-	var mode string
-	if json.Unmarshal(raw, &mode) == nil {
-		return mode, true, nil
+	if fb == '"' {
+		if mode, ok := unmarshalJSONString(raw); ok {
+			return mode, true, nil
+		}
 	}
 	var named struct {
 		Type string `json:"type"`
@@ -429,37 +502,37 @@ func responsesToolChoice(raw json.RawMessage) (any, bool, error) {
 	if named.Type != "function" || named.Name == "" {
 		return nil, false, fmt.Errorf("unsupported tool_choice type %q", named.Type)
 	}
-	return map[string]any{"type": "function", "function": map[string]any{"name": named.Name}}, true, nil
+	return openAIToolChoiceNamed{
+		Type:     "function",
+		Function: openAIToolChoiceFn{Name: named.Name},
+	}, true, nil
 }
 
-// responsesFormatInto moves Structured Outputs from text.format to
+// responsesBuildFormat moves Structured Outputs from text.format to
 // response_format, flattening the extra json_schema level.
-func responsesFormatInto(body map[string]any, text *responsesText) error {
+func responsesBuildFormat(text *responsesText) (*openAIResponseFormat, error) {
 	if text == nil || text.Format == nil {
-		return nil
+		return nil, nil
 	}
 	f := text.Format
 	switch f.Type {
 	case "", "text":
-		return nil // the default; no response_format needed
+		return nil, nil // the default; no response_format needed
 	case "json_object":
-		body["response_format"] = map[string]any{"type": "json_object"}
-		return nil
+		return responseFormatJSONObject, nil
 	case "json_schema":
-		if len(f.Schema) == 0 || string(f.Schema) == "null" {
-			return errors.New("text.format of type json_schema requires a schema")
+		if isJSONNullOrEmpty(f.Schema) {
+			return nil, errors.New("text.format of type json_schema requires a schema")
 		}
 		name := f.Name
 		if name == "" {
 			name = "response"
 		}
-		inner := map[string]any{"name": name, "schema": f.Schema}
-		if f.Strict != nil {
-			inner["strict"] = *f.Strict
-		}
-		body["response_format"] = map[string]any{"type": "json_schema", "json_schema": inner}
-		return nil
+		return &openAIResponseFormat{
+			Type:       "json_schema",
+			JSONSchema: &openAIJSONSchemaFormat{Name: name, Schema: f.Schema, Strict: f.Strict},
+		}, nil
 	default:
-		return fmt.Errorf("unsupported text.format type %q", f.Type)
+		return nil, fmt.Errorf("unsupported text.format type %q", f.Type)
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/sha256"
 	"fmt"
@@ -193,8 +194,7 @@ func (c *responseCache) isCacheEligible(endpoint string, model string, stream bo
 		return false
 	}
 	if cc := reqHeader.Get("Cache-Control"); cc != "" {
-		lower := strings.ToLower(cc)
-		if strings.Contains(lower, "no-store") || strings.Contains(lower, "no-cache") {
+		if containsFoldASCII(cc, "no-store") || containsFoldASCII(cc, "no-cache") {
 			return false
 		}
 	}
@@ -210,12 +210,52 @@ func (c *responseCache) isCacheEligible(endpoint string, model string, stream bo
 
 // hasZeroTemperature checks top-level "temperature" == 0 without decoding the
 // full request body.
+// containsFoldASCII reports whether s contains lowercase ASCII needle ignoring ASCII case.
+func containsFoldASCII(s, needle string) bool {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := needle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// hasZeroTemperature checks top-level "temperature" == 0 without decoding the
+// full request body.
 func hasZeroTemperature(raw []byte) bool {
 	val, found, ok := findTopLevelField(raw, "temperature")
 	if !ok || !found || len(val) == 0 {
 		return false
 	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(string(val)), 64)
+	val = bytes.TrimSpace(val)
+	switch string(val) {
+	case "0", "0.0", "0.00":
+		return true
+	}
+	f, err := strconv.ParseFloat(string(val), 64)
 	return err == nil && f == 0
 }
 
@@ -224,15 +264,32 @@ func hasZeroTemperature(raw []byte) bool {
 // remapped upstreams.
 func responseCacheKey(clientKeyID, endpointName, model string, primary RouteTarget, raw []byte) [32]byte {
 	h := sha256.New()
-	writePart := func(s string) {
-		h.Write([]byte(s))
-		h.Write([]byte{0})
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
+	appendPart := func(s string) {
+		if len(s)+1 > cap(buf)-len(buf) {
+			if len(buf) > 0 {
+				h.Write(buf)
+				buf = stackBuf[:0]
+			}
+			if len(s)+1 > cap(buf) {
+				var sep [1]byte
+				h.Write([]byte(s))
+				h.Write(sep[:])
+				return
+			}
+		}
+		buf = append(buf, s...)
+		buf = append(buf, 0)
 	}
-	writePart(clientKeyID)
-	writePart(endpointName)
-	writePart(model)
-	writePart(primary.Backend)
-	writePart(primary.Upstream)
+	appendPart(clientKeyID)
+	appendPart(endpointName)
+	appendPart(model)
+	appendPart(primary.Backend)
+	appendPart(primary.Upstream)
+	if len(buf) > 0 {
+		h.Write(buf)
+	}
 	h.Write(raw)
 	var sum [32]byte
 	h.Sum(sum[:0])

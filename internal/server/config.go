@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"os"
 	"strings"
 	"time"
@@ -285,8 +287,9 @@ type backend struct {
 	name           string
 	baseURL        string
 	apiFormat      string
-	authHeader     string
-	authFormat     string
+	authHeader      string
+	authHeaderCanon string
+	authFormat      string
 	pool           *KeyPool
 	client         *http.Client
 	route          *routeMetrics
@@ -410,6 +413,7 @@ func (c *Config) resolveBackends() (map[string]*backend, error) {
 				maxTokens:     p.MaxTokens,
 			}
 			b.authHeader, b.authFormat = defaultProviderAuth(b.apiFormat, b.authHeader, b.authFormat)
+			b.authHeaderCanon = textproto.CanonicalMIMEHeaderKey(b.authHeader)
 			strip := true
 			if p.StripReasoningContent != nil {
 				strip = *p.StripReasoningContent
@@ -470,6 +474,7 @@ func (c *Config) resolveBackends() (map[string]*backend, error) {
 		if b.authFormat == "" {
 			b.authFormat = "Bearer %s"
 		}
+		b.authHeaderCanon = textproto.CanonicalMIMEHeaderKey(b.authHeader)
 		out[name] = b
 	}
 
@@ -593,6 +598,7 @@ func newClient(timeoutSeconds int, allowPrivate ...bool) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		TLSClientConfig:       &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(256)},
 		ExpectContinueTimeout: 1 * time.Second,
 		WriteBufferSize:       32 << 10,
 		ReadBufferSize:        32 << 10,
@@ -651,4 +657,21 @@ func providerFingerprint(p *ProviderConfig) string {
 		KeepWarmSeconds: p.KeepWarmSeconds,
 	})
 	return string(b)
+}
+
+func (b *backend) setAuthHeader(h http.Header, key string) {
+	hdr := b.authHeaderCanon
+	if hdr == "" {
+		hdr = textproto.CanonicalMIMEHeaderKey(b.authHeader)
+	}
+	var val string
+	switch b.authFormat {
+	case "Bearer %s":
+		val = "Bearer " + key
+	case "%s":
+		val = key
+	default:
+		val = fmt.Sprintf(b.authFormat, key)
+	}
+	h[hdr] = []string{val}
 }

@@ -8,8 +8,10 @@ import (
 	"strings"
 )
 
+var reasoningPrefixMarker = []byte(`"reasoning`)
+
 func hasReasoningMarkers(raw []byte) bool {
-	return bytes.Contains(raw, reasoningMarkers[0]) || bytes.Contains(raw, reasoningMarkers[1])
+	return bytes.Contains(raw, reasoningPrefixMarker)
 }
 
 func remapBody(raw []byte, upstreamModel string, isMistral bool, backendName string) []byte {
@@ -36,6 +38,9 @@ func remapBody(raw []byte, upstreamModel string, isMistral bool, backendName str
 		if err != nil {
 			return raw
 		}
+		return out
+	}
+	if out, handled := spliceBackendRemap(raw, upstreamModel, isMistral, false, 0); handled {
 		return out
 	}
 	parsed, ok := decodeChunkMap(raw)
@@ -332,15 +337,35 @@ func prepareChatBody(raw []byte, scan topLevelScan, upstreamModel string, isMist
 	if len(raw) == 0 {
 		return raw, reasoningContext{key: reasoningKey{scope: scope}}
 	}
-	if !isMistral && backendName != "freeinference" && stripReasoning && !hasReasoningMarkers(raw) {
+	if !isMistral && backendName != "freeinference" && stripReasoning {
 		if scan.valid {
-			return spliceFromScan(raw, scan, upstreamModel, maxTokens), reasoningContext{}
+			if out, handled := spliceFromScanStrip(raw, scan, upstreamModel, maxTokens); handled {
+				return out, reasoningContext{}
+			}
+		} else {
+			modified := raw
+			handled := !hasReasoningMarkers(raw)
+			if !handled {
+				modified, handled = stripReasoningContentFast(raw)
+			}
+			if handled {
+				modified = remapBody(modified, upstreamModel, false, backendName)
+				if maxTokens > 0 {
+					modified = capMaxTokens(modified, maxTokens)
+				}
+				return modified, reasoningContext{}
+			}
 		}
-		modified := remapBody(raw, upstreamModel, false, backendName)
-		if maxTokens > 0 {
-			modified = capMaxTokens(modified, maxTokens)
+	}
+	if !isMistral && backendName != "freeinference" && !stripReasoning && scan.valid {
+		if out, replay, handled := spliceFromScanReplay(raw, scan, upstreamModel, maxTokens, cache, scope); handled {
+			return out, replay
 		}
-		return modified, reasoningContext{}
+	}
+	if (isMistral || backendName == "freeinference") && stripReasoning {
+		if out, handled := spliceBackendRemap(raw, upstreamModel, isMistral, true, maxTokens); handled {
+			return out, reasoningContext{}
+		}
 	}
 	parsed, ok := decodeChunkMap(raw)
 	if !ok || parsed == nil {
@@ -348,13 +373,17 @@ func prepareChatBody(raw []byte, scan topLevelScan, upstreamModel string, isMist
 	}
 	applyBackendRemapMap(parsed, upstreamModel, isMistral, backendName)
 	var replay reasoningContext
+	changed := false
 	if stripReasoning {
-		stripReasoningContentMap(parsed)
+		changed = stripReasoningContentMap(parsed)
 	} else {
-		_, replay = ensureReasoningReplayMap(parsed, cache, scope)
+		changed, replay = ensureReasoningReplayMap(parsed, cache, scope)
 	}
-	if maxTokens > 0 {
-		capMaxTokensMap(parsed, maxTokens)
+	if maxTokens > 0 && capMaxTokensMap(parsed, maxTokens) {
+		changed = true
+	}
+	if !isMistral && backendName != "freeinference" && !changed && scan.valid {
+		return spliceFromScan(raw, scan, upstreamModel, maxTokens), replay
 	}
 	out, err := json.Marshal(parsed)
 	if err != nil {
@@ -401,6 +430,9 @@ func stripReasoningContent(raw []byte, strip bool) []byte {
 	// nothing to strip — skip the full decode/re-encode entirely.
 	if !hasReasoningMarkers(raw) {
 		return raw
+	}
+	if out, handled := stripReasoningContentFast(raw); handled {
+		return out
 	}
 	parsed, ok := decodeChunkMap(raw)
 	if !ok {
@@ -508,30 +540,61 @@ func extractUsage(u *usageJSON) (in, out, cache uint64, ok bool) {
 	return 0, 0, 0, false
 }
 
+func parseUsageSlice(raw []byte) (in, out, cache uint64, ok bool) {
+	if in, out, cache, ok, handled := parseUsageObject(raw); handled {
+		return in, out, cache, ok
+	}
+	var u usageJSON
+	if json.Unmarshal(raw, &u) == nil {
+		return extractUsage(&u)
+	}
+	return 0, 0, 0, false
+}
+
+func usageFromTopLevelSlices(usageVal, respVal []byte) (in, out, cache uint64, ok, handled bool) {
+	if len(usageVal) > 0 && !bytes.Equal(usageVal, jsonNullBytes) {
+		in, out, cache, ok = parseUsageSlice(usageVal)
+		return in, out, cache, ok, true
+	}
+	if len(respVal) > 0 && respVal[0] == '{' {
+		if nested, nFound, nScanned := findTopLevelField(respVal, "usage"); nScanned {
+			if nFound && len(nested) > 0 && !bytes.Equal(nested, jsonNullBytes) {
+				in, out, cache, ok = parseUsageSlice(nested)
+			}
+			return in, out, cache, ok, true
+		}
+		return 0, 0, 0, false, false
+	}
+	return 0, 0, 0, false, true
+}
+
+// validateAndExtractUsage validates RFC 8259 JSON syntax and extracts usage
+// fields in a single top-level pass for in-memory JSON object responses.
+func validateAndExtractUsage(body []byte) (valid bool, in, out, cache uint64, ok bool) {
+	if len(body) == 0 {
+		return false, 0, 0, 0, false
+	}
+	if usageVal, respVal, scanned := findTopLevelUsageOrResponse(body); scanned {
+		if in, out, cache, ok, handled := usageFromTopLevelSlices(usageVal, respVal); handled {
+			return true, in, out, cache, ok
+		}
+		in, out, cache, ok = usageOf(body)
+		return true, in, out, cache, ok
+	}
+	if !validateJSON(body) {
+		return false, 0, 0, 0, false
+	}
+	in, out, cache, ok = usageOf(body)
+	return true, in, out, cache, ok
+}
+
 func usageOf(body []byte) (in, out, cache uint64, ok bool) {
 	if len(body) == 0 {
 		return 0, 0, 0, false
 	}
 	if usageVal, respVal, scanned := findTopLevelUsageOrResponse(body); scanned {
-		if len(usageVal) > 0 && !bytes.Equal(usageVal, jsonNullBytes) {
-			var u usageJSON
-			if json.Unmarshal(usageVal, &u) == nil {
-				return extractUsage(&u)
-			}
-			return 0, 0, 0, false
-		}
-		if len(respVal) > 0 && respVal[0] == '{' {
-			if nested, nFound, nScanned := findTopLevelField(respVal, "usage"); nScanned {
-				if nFound && len(nested) > 0 && !bytes.Equal(nested, jsonNullBytes) {
-					var u usageJSON
-					if json.Unmarshal(nested, &u) == nil {
-						return extractUsage(&u)
-					}
-				}
-				return 0, 0, 0, false
-			}
-		} else {
-			return 0, 0, 0, false
+		if in, out, cache, ok, handled := usageFromTopLevelSlices(usageVal, respVal); handled {
+			return in, out, cache, ok
 		}
 	}
 	var p struct {

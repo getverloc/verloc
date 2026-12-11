@@ -510,7 +510,7 @@ func TestStreamingClientDisconnectClassifiedAsCanceledNotBackendFailure(t *testi
 				t.Fatalf("%s client disconnect penalized backend health: ewmaErr=%v", proto, ewmaErr)
 			}
 			s.admissionMu.Lock()
-			active := s.active
+			active := s.admissionActive()
 			s.admissionMu.Unlock()
 			if active != 0 {
 				t.Fatalf("%s client disconnect leaked %d admissions", proto, active)

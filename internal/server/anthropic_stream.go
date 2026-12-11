@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
+	"strconv"
 	"time"
 )
 
@@ -28,15 +28,17 @@ type anthropicStreamState struct {
 	toolOpen   bool
 	textOpen   bool
 	thinkOpen  bool
-	toolJSON   strings.Builder
-	toolID     string
-	toolName   string
+	toolID   string
+	toolName string
 	// completion bookkeeping
 	stopReason *string
 	inputTok   uint64
 	outputTok  uint64
 	cacheTok   uint64
 	usageKnown bool
+	// reusable SSE frame buffer (owned by streamCopyAnthropic when buffered=true)
+	outBuf   []byte
+	buffered bool
 }
 
 func newAnthropicStreamState(model string) *anthropicStreamState {
@@ -47,15 +49,50 @@ func newAnthropicStreamState(model string) *anthropicStreamState {
 // Client write errors are wrapped in *streamClientError so forward() classifies
 // client disconnects as 499 canceled rather than 502 upstream interruption.
 func writeAnthropicEvent(w http.ResponseWriter, event string, payload any) error {
+	var tmp anthropicStreamState
+	return tmp.emitEvent(w, event, payload)
+}
+
+func (a *anthropicStreamState) flushBuf(w http.ResponseWriter) error {
+	if len(a.outBuf) == 0 {
+		return nil
+	}
+	_, err := w.Write(a.outBuf)
+	a.outBuf = a.outBuf[:0]
+	if err != nil {
+		return &streamClientError{err}
+	}
+	return nil
+}
+
+func (a *anthropicStreamState) emitEvent(w http.ResponseWriter, event string, payload any) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	if _, err := w.Write([]byte("event: " + event + "\n")); err != nil {
-		return &streamClientError{err}
+	a.outBuf = append(a.outBuf, "event: "...)
+	a.outBuf = append(a.outBuf, event...)
+	a.outBuf = append(a.outBuf, "\ndata: "...)
+	a.outBuf = append(a.outBuf, b...)
+	a.outBuf = append(a.outBuf, "\n\n"...)
+	if !a.buffered || len(a.outBuf) >= sseCoalesceFlushBytes {
+		return a.flushBuf(w)
 	}
-	if _, err := w.Write([]byte("data: " + string(b) + "\n\n")); err != nil {
-		return &streamClientError{err}
+	return nil
+}
+
+func (a *anthropicStreamState) emitDeltaQuoted(w http.ResponseWriter, deltaType, fieldName string, quoted []byte) error {
+	a.outBuf = append(a.outBuf, "event: content_block_delta\ndata: {\"delta\":{\""...)
+	a.outBuf = append(a.outBuf, fieldName...)
+	a.outBuf = append(a.outBuf, "\":"...)
+	a.outBuf = append(a.outBuf, quoted...)
+	a.outBuf = append(a.outBuf, ",\"type\":\""...)
+	a.outBuf = append(a.outBuf, deltaType...)
+	a.outBuf = append(a.outBuf, "\"},\"index\":"...)
+	a.outBuf = strconv.AppendInt(a.outBuf, int64(a.blockIndex), 10)
+	a.outBuf = append(a.outBuf, ",\"type\":\"content_block_delta\"}\n\n"...)
+	if !a.buffered || len(a.outBuf) >= sseCoalesceFlushBytes {
+		return a.flushBuf(w)
 	}
 	return nil
 }
@@ -86,7 +123,7 @@ func (a *anthropicStreamState) messageStart() map[string]any {
 // previous one first. Consecutive same-type deltas reuse the open block.
 func (a *anthropicStreamState) beginBlock(w http.ResponseWriter, kind string) error {
 	if !a.started {
-		if err := writeAnthropicEvent(w, "message_start", a.messageStart()); err != nil {
+		if err := a.emitEvent(w, "message_start", a.messageStart()); err != nil {
 			return err
 		}
 		a.started = true
@@ -116,7 +153,7 @@ func (a *anthropicStreamState) beginBlock(w http.ResponseWriter, kind string) er
 	if kind == "thinking" {
 		block["content_block"] = map[string]any{"type": "thinking", "thinking": ""}
 	}
-	return writeAnthropicEvent(w, "content_block_start", block)
+	return a.emitEvent(w, "content_block_start", block)
 }
 
 // closeBlock emits content_block_stop for the open block, if any.
@@ -124,7 +161,7 @@ func (a *anthropicStreamState) closeBlock(w http.ResponseWriter) error {
 	if !a.textOpen && !a.thinkOpen && !a.toolOpen {
 		return nil
 	}
-	if err := writeAnthropicEvent(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": a.blockIndex}); err != nil {
+	if err := a.emitEvent(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": a.blockIndex}); err != nil {
 		return err
 	}
 	a.textOpen, a.thinkOpen, a.toolOpen = false, false, false
@@ -137,7 +174,7 @@ func (a *anthropicStreamState) closeBlock(w http.ResponseWriter) error {
 // must be the last thing written on a successful stream.
 func (a *anthropicStreamState) finish(w http.ResponseWriter) error {
 	if !a.started {
-		if err := writeAnthropicEvent(w, "message_start", a.messageStart()); err != nil {
+		if err := a.emitEvent(w, "message_start", a.messageStart()); err != nil {
 			return err
 		}
 		a.started = true
@@ -146,7 +183,7 @@ func (a *anthropicStreamState) finish(w http.ResponseWriter) error {
 		return err
 	}
 	stop, _ := anthropicStop(a.stopReason, a.model)
-	if err := writeAnthropicEvent(w, "message_delta", map[string]any{
+	if err := a.emitEvent(w, "message_delta", map[string]any{
 		"type": "message_delta",
 		"delta": map[string]any{
 			"stop_reason":   *stop,
@@ -160,7 +197,7 @@ func (a *anthropicStreamState) finish(w http.ResponseWriter) error {
 	}); err != nil {
 		return err
 	}
-	return writeAnthropicEvent(w, "message_stop", map[string]any{"type": "message_stop"})
+	return a.emitEvent(w, "message_stop", map[string]any{"type": "message_stop"})
 }
 
 // emitPing writes an SSE comment ping. Claude Code's idle watchdog measures
@@ -176,6 +213,30 @@ func emitPing(w http.ResponseWriter) error {
 // The payload may be a chat chunk or a Responses event; only chat chunks are
 // translated, everything else is ignored.
 func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte, model string) error {
+	return a.ingestChunkWithUsage(w, payload, model, false, 0, 0, 0, false)
+}
+
+func (a *anthropicStreamState) ingestChunkWithUsage(w http.ResponseWriter, payload []byte, model string, usageParsed bool, uIn, uOut, uCache uint64, uKnown bool) error {
+	if contentQuoted, reasonQuoted, handled := parseSimpleChatDelta(payload); handled {
+		if len(contentQuoted) > 0 {
+			if err := a.beginBlock(w, "text"); err != nil {
+				return err
+			}
+			if err := a.emitDeltaQuoted(w, "text_delta", "text", contentQuoted); err != nil {
+				return err
+			}
+		}
+		if len(reasonQuoted) > 0 {
+			if err := a.beginBlock(w, "thinking"); err != nil {
+				return err
+			}
+			if err := a.emitDeltaQuoted(w, "thinking_delta", "thinking", reasonQuoted); err != nil {
+				return err
+			}
+		}
+		a.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
+		return nil
+	}
 	var chunk struct {
 		Type    string `json:"type"` // set on Responses events; absent on chat
 		Choices []struct {
@@ -205,7 +266,7 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 	if len(chunk.Choices) == 0 {
 		// Usage-only chunk (stream_options.include_usage sends an empty-
 		// choices chunk with usage last).
-		a.ingestUsage(payload)
+		a.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
 		return nil
 	}
 	choice := chunk.Choices[0]
@@ -217,7 +278,7 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		if err := a.beginBlock(w, "text"); err != nil {
 			return err
 		}
-		if err := writeAnthropicEvent(w, "content_block_delta", map[string]any{
+		if err := a.emitEvent(w, "content_block_delta", map[string]any{
 			"type":  "content_block_delta",
 			"index": a.blockIndex,
 			"delta": map[string]any{"type": "text_delta", "text": d.Content},
@@ -233,7 +294,7 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		if err := a.beginBlock(w, "thinking"); err != nil {
 			return err
 		}
-		if err := writeAnthropicEvent(w, "content_block_delta", map[string]any{
+		if err := a.emitEvent(w, "content_block_delta", map[string]any{
 			"type":  "content_block_delta",
 			"index": a.blockIndex,
 			"delta": map[string]any{"type": "thinking_delta", "thinking": thinking},
@@ -252,7 +313,6 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		if !a.toolOpen {
 			a.toolID = tc.ID
 			a.toolName = tc.Function.Name
-			a.toolJSON.Reset()
 			if err := a.beginBlock(w, "tool_use"); err != nil {
 				return err
 			}
@@ -263,8 +323,7 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 		if tc.Function.Name != "" {
 			a.toolName = tc.Function.Name
 		}
-		a.toolJSON.WriteString(tc.Function.Arguments)
-		if err := writeAnthropicEvent(w, "content_block_delta", map[string]any{
+		if err := a.emitEvent(w, "content_block_delta", map[string]any{
 			"type":  "content_block_delta",
 			"index": a.blockIndex,
 			"delta": map[string]any{"type": "input_json_delta", "partial_json": tc.Function.Arguments},
@@ -272,16 +331,19 @@ func (a *anthropicStreamState) ingestChunk(w http.ResponseWriter, payload []byte
 			return err
 		}
 	}
-	a.ingestUsage(payload)
+	a.applyUsage(payload, usageParsed, uIn, uOut, uCache, uKnown)
 	return nil
 }
 
 // ingestUsage extracts usage from a chunk payload if present.
-func (a *anthropicStreamState) ingestUsage(payload []byte) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) {
-		return
+func (a *anthropicStreamState) applyUsage(payload []byte, parsed bool, in, out, cache uint64, known bool) {
+	if !parsed {
+		if !bytes.Contains(payload, usageMarker) {
+			return
+		}
+		in, out, cache, known = usageOf(payload)
 	}
-	if in, out, cache, known := usageOf(payload); known {
+	if known {
 		a.inputTok, a.outputTok, a.cacheTok = in, out, cache
 		a.usageKnown = true
 	}
@@ -294,24 +356,37 @@ func (a *anthropicStreamState) ingestUsage(payload []byte) {
 // streamClientError on client write failure, io.ErrUnexpectedEOF on truncation).
 func streamCopyAnthropic(w http.ResponseWriter, src io.Reader, model string, onUsage func(in, out, cache uint64), onFirst func()) error {
 	state := newAnthropicStreamState(model)
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 4096), maxSSELineBytes)
+	bufPtr := sseEventBufPool.Get().(*[]byte)
+	state.outBuf = (*bufPtr)[:0]
+	state.buffered = true
+	defer func() {
+		if cap(state.outBuf) <= maxPooledBufCap {
+			*bufPtr = state.outBuf[:0]
+			sseEventBufPool.Put(bufPtr)
+		}
+	}()
+
+	br := sseReaderPool.Get().(*bufio.Reader)
+	br.Reset(src)
+	defer func() {
+		br.Reset(nil)
+		sseReaderPool.Put(br)
+	}()
+	var lineScratch []byte
+
 	terminal, finished := false, false
 	flusher, _ := w.(http.Flusher)
+	flushErr, hasFlushErr := w.(interface{ FlushError() error })
 	// lastPing bounds the gap between client-visible events so Claude
 	// Code's streaming idle watchdog is not tripped by long thinking
 	// pauses upstream. 15s is comfortably under the 60s default watchdog.
 	lastPing := time.Now()
-	maybePing := func() error {
-		if time.Since(lastPing) < 15*time.Second {
-			return nil
-		}
-		lastPing = time.Now()
-		return emitPing(w)
-	}
 	flush := func() error {
-		if f, ok := w.(interface{ FlushError() error }); ok {
-			if err := f.FlushError(); err != nil {
+		if err := state.flushBuf(w); err != nil {
+			return err
+		}
+		if hasFlushErr {
+			if err := flushErr.FlushError(); err != nil {
 				return &streamClientError{err}
 			}
 		} else if flusher != nil {
@@ -319,51 +394,77 @@ func streamCopyAnthropic(w http.ResponseWriter, src io.Reader, model string, onU
 		}
 		return nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "data:") {
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "[DONE]" {
+	maybePing := func() error {
+		if time.Since(lastPing) < 15*time.Second {
+			return nil
+		}
+		lastPing = time.Now()
+		if err := state.flushBuf(w); err != nil {
+			return err
+		}
+		return emitPing(w)
+	}
+	for {
+		line, nextScratch, eof, err := readSSELine(br, lineScratch, maxSSELineBytes)
+		lineScratch = nextScratch
+		if err != nil {
+			return err
+		}
+		if eof {
+			break
+		}
+		if bytes.HasPrefix(line, sseDataPrefix) {
+			data := bytes.TrimSpace(line[len(sseDataPrefix):])
+			if bytes.Equal(data, sseDonePayload) {
 				terminal = true
-			} else if payload != "" {
-				data := []byte(payload)
-				var event struct {
-					Type    string          `json:"type"`
-					Error   json.RawMessage `json:"error"`
-					Choices []struct {
-						Finish *string `json:"finish_reason"`
-					} `json:"choices"`
-				}
-				if json.Unmarshal(data, &event) == nil {
-					if event.Type == "response.completed" {
-						terminal = true
+			} else if len(data) > 0 {
+				if needsSSEEventParse(data) {
+					var event struct {
+						Type    string          `json:"type"`
+						Error   json.RawMessage `json:"error"`
+						Choices []struct {
+							Finish *string `json:"finish_reason"`
+						} `json:"choices"`
 					}
-					if len(event.Error) > 0 && string(event.Error) != "null" {
-						terminal = true
-					}
-					for _, c := range event.Choices {
-						if c.Finish != nil {
-							finished = true
+					if json.Unmarshal(data, &event) == nil {
+						if event.Type == "response.completed" {
+							terminal = true
+						}
+						if len(event.Error) > 0 && string(event.Error) != "null" {
+							terminal = true
+						}
+						for _, c := range event.Choices {
+							if c.Finish != nil {
+								finished = true
+							}
 						}
 					}
 				}
-				if onUsage != nil && bytes.Contains(data, usageMarker) {
-					if in, out, cache, known := usageOf(data); known {
-						onUsage(in, out, cache)
+				var uIn, uOut, uCache uint64
+				usageParsed, uKnown := false, false
+				if bytes.Contains(data, usageMarker) {
+					usageParsed = true
+					uIn, uOut, uCache, uKnown = usageOf(data)
+					if uKnown && onUsage != nil {
+						onUsage(uIn, uOut, uCache)
 					}
 				}
 				if !terminal {
-					if err := state.ingestChunk(w, data, model); err != nil {
+					if err := state.ingestChunkWithUsage(w, data, model, usageParsed, uIn, uOut, uCache, uKnown); err != nil {
 						return err
 					}
 				}
 			}
+			firstChunk := false
 			if onFirst != nil {
 				onFirst()
 				onFirst = nil
+				firstChunk = true
 			}
-			if err := flush(); err != nil {
-				return err
+			if firstChunk || terminal || br.Buffered() == 0 || len(state.outBuf) >= sseCoalesceFlushBytes {
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 			// Idle-gap pings: only meaningful once the message has started
 			// (a ping before message_start is harmless but noisy).
@@ -378,14 +479,8 @@ func streamCopyAnthropic(w http.ResponseWriter, src io.Reader, model string, onU
 			if err := state.finish(w); err != nil {
 				return err
 			}
-			if err := flush(); err != nil {
-				return err
-			}
-			return nil
+			return flush()
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
 	}
 	if !terminal && !finished {
 		return io.ErrUnexpectedEOF

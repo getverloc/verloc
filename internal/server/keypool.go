@@ -60,7 +60,6 @@ func (k *KeyState) cost() float64 { return math.Float64frombits(k.costBits.Load(
 type KeyEventHook func(key string, event string, status int, msg string)
 
 type KeyPool struct {
-	mu       sync.Mutex
 	states   []*KeyState
 	rr       atomic.Uint64
 	cooldown time.Duration
@@ -409,8 +408,7 @@ func (p *KeyPool) Count() int { return len(p.states) }
 // is cached on the state, which removes the repeated maskKey work without
 // handing out shared memory.
 func (p *KeyPool) Stats() []KeyStat {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// p.states is immutable after construction and every dynamic field is atomic.
 	now := time.Now().UnixNano()
 	out := make([]KeyStat, 0, len(p.states))
 	for _, s := range p.states {

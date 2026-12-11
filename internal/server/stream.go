@@ -25,7 +25,13 @@ const maxSSELineBytes = 8 << 20
 // stream for sending a legitimately large event.
 const maxEventBufBytes = 2 << 20
 
-const maxPooledBufCap = 64 << 10
+const (
+	maxPooledBufCap       = 64 << 10
+	spillMemInitCap       = 64 << 10
+	maxPooledSpillMemCap  = 128 << 10
+	maxPreallocBodyBytes  = 1 << 20
+	sseCoalesceFlushBytes = 4 << 10
+)
 
 var (
 	spillChunkPool = sync.Pool{
@@ -34,10 +40,15 @@ var (
 			return &b
 		},
 	}
-	sseScannerBufPool = sync.Pool{
+	spillMemPool = sync.Pool{
 		New: func() any {
-			b := make([]byte, 16<<10)
+			b := make([]byte, 0, spillMemInitCap)
 			return &b
+		},
+	}
+	sseReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 16<<10)
 		},
 	}
 	sseEventBufPool = sync.Pool{
@@ -64,8 +75,11 @@ type committedStreamWriter struct {
 	response     *http.Response
 	requestID    string
 	idle         time.Duration
+	lastDeadline time.Time
 	beforeCommit func() error
 	committed    bool
+	noDeadline   bool
+	noFlush      bool
 }
 
 func (w *committedStreamWriter) controller() *http.ResponseController {
@@ -73,6 +87,22 @@ func (w *committedStreamWriter) controller() *http.ResponseController {
 		w.rc = http.NewResponseController(w.ResponseWriter)
 	}
 	return w.rc
+}
+
+func (w *committedStreamWriter) extendDeadline() {
+	if w.noDeadline || w.idle <= 0 {
+		return
+	}
+	now := time.Now()
+	step := min(w.idle/4, time.Second)
+	if !w.lastDeadline.IsZero() && now.Sub(w.lastDeadline) < step {
+		return
+	}
+	if err := w.controller().SetWriteDeadline(now.Add(w.idle)); errors.Is(err, http.ErrNotSupported) {
+		w.noDeadline = true
+		return
+	}
+	w.lastDeadline = now
 }
 
 func (w *committedStreamWriter) Write(p []byte) (int, error) {
@@ -85,15 +115,18 @@ func (w *committedStreamWriter) Write(p []byte) (int, error) {
 		w.ResponseWriter.WriteHeader(http.StatusOK)
 		w.committed = true
 	}
-	_ = w.controller().SetWriteDeadline(time.Now().Add(w.idle))
+	w.extendDeadline()
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *committedStreamWriter) FlushError() error {
-	rc := w.controller()
-	_ = rc.SetWriteDeadline(time.Now().Add(w.idle))
-	err := rc.Flush()
+	w.extendDeadline()
+	if w.noFlush {
+		return nil
+	}
+	err := w.controller().Flush()
 	if errors.Is(err, http.ErrNotSupported) {
+		w.noFlush = true
 		return nil
 	}
 	return err
@@ -127,54 +160,115 @@ func createSpillFile() (*os.File, error) {
 }
 
 type spillBody struct {
-	mem      []byte // prefix, up to nonStreamMemLimit
+	mem      []byte  // prefix, up to nonStreamMemLimit
+	memPtr   *[]byte // pooled backing handle returned in close()
 	file     *os.File
 	fileSize int64
 	size     int64
 }
 
-func readSpillBody(r io.Reader) (*spillBody, error) {
-	b := &spillBody{}
-	chunkPtr := spillChunkPool.Get().(*[]byte)
-	chunk := *chunkPtr
-	defer spillChunkPool.Put(chunkPtr)
+// readRequestBody reads an HTTP request body while honoring a bounded
+// Content-Length pre-allocation hint to avoid repeated slice growth doublings
+// and protect against spoofed huge Content-Length headers.
+func readRequestBody(r io.Reader, contentLength, maxBodyBytes int64) ([]byte, error) {
+	if contentLength <= 0 {
+		return io.ReadAll(r)
+	}
+	hint := contentLength
+	if maxBodyBytes > 0 && hint > maxBodyBytes {
+		hint = maxBodyBytes
+	}
+	if hint > maxPreallocBodyBytes {
+		hint = maxPreallocBodyBytes
+	}
+	buf := make([]byte, 0, hint+1)
 	for {
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return buf, err
+		}
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+	}
+}
+
+func readSpillBody(r io.Reader) (*spillBody, error) {
+	return readSpillBodyWithHint(r, -1)
+}
+
+func readSpillBodyWithHint(r io.Reader, contentLength int64) (*spillBody, error) {
+	b := &spillBody{}
+	memLimit := nonStreamMemLimit
+	if contentLength > maxPooledSpillMemCap && memLimit > maxPooledSpillMemCap {
+		hint := min(contentLength+1, memLimit, maxPreallocBodyBytes)
+		b.mem = make([]byte, 0, hint)
+	} else if memLimit > 0 {
+		ptr := spillMemPool.Get().(*[]byte)
+		b.memPtr = ptr
+		b.mem = (*ptr)[:0]
+	}
+	var chunkPtr *[]byte
+	for {
+		room := memLimit - int64(len(b.mem))
+		if b.file == nil && room > 0 {
+			if len(b.mem) == cap(b.mem) {
+				nextCap := cap(b.mem) * 2
+				if nextCap == 0 {
+					nextCap = 32 << 10
+				}
+				if int64(nextCap) > memLimit {
+					nextCap = int(memLimit)
+				}
+				grown := make([]byte, len(b.mem), nextCap)
+				copy(grown, b.mem)
+				if b.memPtr != nil && nextCap > maxPooledSpillMemCap {
+					*b.memPtr = (*b.memPtr)[:0]
+					spillMemPool.Put(b.memPtr)
+					b.memPtr = nil
+				}
+				b.mem = grown
+			}
+			avail := cap(b.mem) - len(b.mem)
+			if int64(avail) > room {
+				avail = int(room)
+			}
+			n, err := r.Read(b.mem[len(b.mem) : len(b.mem)+avail])
+			if n > 0 {
+				b.mem = b.mem[:len(b.mem)+n]
+				b.size += int64(n)
+			}
+			if err == io.EOF {
+				return b, nil
+			}
+			if err != nil {
+				return b, err
+			}
+			continue
+		}
+		if chunkPtr == nil {
+			chunkPtr = spillChunkPool.Get().(*[]byte)
+			defer spillChunkPool.Put(chunkPtr)
+		}
+		chunk := *chunkPtr
 		n, err := r.Read(chunk)
 		if n > 0 {
-			data := chunk[:n]
-			b.size += int64(n)
 			if b.file == nil {
-				room := nonStreamMemLimit - int64(len(b.mem))
-				if int64(len(data)) <= room {
-					if len(b.mem) == 0 && err == io.EOF {
-						// Single-read response: allocate exact size without growth doubling.
-						b.mem = make([]byte, n)
-						copy(b.mem, data)
-						return b, nil
-					}
-					b.mem = append(b.mem, data...)
-				} else {
-					// This chunk crosses the memory limit: mem keeps the
-					// prefix, the remainder starts the spill file.
-					b.mem = append(b.mem, data[:int(room)]...)
-					f, ferr := createSpillFile()
-					if ferr != nil {
-						return b, ferr
-					}
-					if _, ferr = f.Write(data[int(room):]); ferr != nil {
-						_ = f.Close()
-						_ = os.Remove(f.Name())
-						return b, ferr
-					}
-					b.file = f
-					b.fileSize = int64(len(data)) - room
+				f, ferr := createSpillFile()
+				if ferr != nil {
+					return b, ferr
 				}
-			} else {
-				if _, werr := b.file.Write(data); werr != nil {
-					return b, werr
-				}
-				b.fileSize += int64(n)
+				b.file = f
 			}
+			if _, werr := b.file.Write(chunk[:n]); werr != nil {
+				return b, werr
+			}
+			b.fileSize += int64(n)
+			b.size += int64(n)
 		}
 		if err == io.EOF {
 			return b, nil
@@ -255,6 +349,16 @@ func (b *spillBody) close() {
 		_ = os.Remove(name)
 		b.file = nil
 	}
+	if b.memPtr != nil {
+		if cap(b.mem) <= maxPooledSpillMemCap {
+			*b.memPtr = b.mem[:0]
+		} else {
+			*b.memPtr = (*b.memPtr)[:0]
+		}
+		spillMemPool.Put(b.memPtr)
+		b.memPtr = nil
+	}
+	b.mem = nil
 }
 
 type idleReader struct {
@@ -351,11 +455,64 @@ func needsSSEEventParse(data []byte) bool {
 // once per line: a standard `data: {...}\n\n` event is two lines, so per-line
 // flushing doubled the write syscalls, the Flush calls and the
 // SetWriteDeadline calls for every chunk.
+func trimTrailingCR(b []byte) []byte {
+	if len(b) > 0 && b[len(b)-1] == '\r' {
+		return b[:len(b)-1]
+	}
+	return b
+}
+
+func readSSELine(br *bufio.Reader, scratch []byte, maxLen int) ([]byte, []byte, bool, error) {
+	frag, err := br.ReadSlice('\n')
+	if err == nil {
+		return trimTrailingCR(frag[:len(frag)-1]), scratch, false, nil
+	}
+	if err == io.EOF {
+		if len(frag) == 0 {
+			return nil, scratch, true, nil
+		}
+		return trimTrailingCR(frag), scratch, false, nil
+	}
+	if err != bufio.ErrBufferFull {
+		return nil, scratch, false, err
+	}
+	scratch = append(scratch[:0], frag...)
+	for err == bufio.ErrBufferFull {
+		if len(scratch) > maxLen {
+			return nil, scratch, false, bufio.ErrTooLong
+		}
+		frag, err = br.ReadSlice('\n')
+		if len(scratch)+len(frag) > maxLen+1 {
+			return nil, scratch, false, bufio.ErrTooLong
+		}
+		scratch = append(scratch, frag...)
+	}
+	if err == nil {
+		line := trimTrailingCR(scratch[:len(scratch)-1])
+		if len(line) > maxLen {
+			return nil, scratch, false, bufio.ErrTooLong
+		}
+		return line, scratch, false, nil
+	}
+	if err == io.EOF {
+		line := trimTrailingCR(scratch)
+		if len(line) > maxLen {
+			return nil, scratch, false, bufio.ErrTooLong
+		}
+		return line, scratch, false, nil
+	}
+	return nil, scratch, false, err
+}
+
 func streamCopyWithUsage(w http.ResponseWriter, src io.Reader, onUsage func(in, out, cache uint64), onFirst func(), opts streamOptions) error {
-	scanner := bufio.NewScanner(src)
-	scanBufPtr := sseScannerBufPool.Get().(*[]byte)
-	scanner.Buffer(*scanBufPtr, maxSSELineBytes)
-	defer sseScannerBufPool.Put(scanBufPtr)
+	br := sseReaderPool.Get().(*bufio.Reader)
+	br.Reset(src)
+	defer func() {
+		br.Reset(nil)
+		sseReaderPool.Put(br)
+	}()
+	var lineScratch []byte
+	var readErr error
 
 	eventBufPtr := sseEventBufPool.Get().(*[]byte)
 	eventBuf := (*eventBufPtr)[:0]
@@ -389,8 +546,13 @@ func streamCopyWithUsage(w http.ResponseWriter, src io.Reader, onUsage func(in, 
 		return nil
 	}
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	for {
+		var line []byte
+		var eof bool
+		line, lineScratch, eof, readErr = readSSELine(br, lineScratch, maxSSELineBytes)
+		if eof || readErr != nil {
+			break
+		}
 		isData := bytes.HasPrefix(line, sseDataPrefix)
 		var rewritten []byte
 		if isData {
@@ -431,19 +593,25 @@ func streamCopyWithUsage(w http.ResponseWriter, src io.Reader, onUsage func(in, 
 				// Reasoning backends: only decode into a generic map when the
 				// alias pass might actually rewrite a "reasoning" field; all
 				// other chunks use the lightweight typed ingest path.
-				if opts.aliasReasoning && bytes.Contains(data, sseReasoningAliasMarker) {
-					if chunk, ok := decodeChunkMap(data); ok {
-						if opts.acc != nil {
-							opts.acc.ingestMap(chunk)
+				if opts.aliasReasoning || opts.acc != nil {
+					if rw, changed, handled := processSSEChunkFast(data, opts.acc, opts.aliasReasoning); handled {
+						if changed {
+							rewritten = rw
 						}
-						if aliasReasoningMap(chunk) {
-							if b, err := json.Marshal(chunk); err == nil {
-								rewritten = b
+					} else if opts.aliasReasoning && bytes.Contains(data, sseReasoningAliasMarker) {
+						if chunk, ok := decodeChunkMap(data); ok {
+							if opts.acc != nil {
+								opts.acc.ingestMap(chunk)
+							}
+							if aliasReasoningMap(chunk) {
+								if b, err := json.Marshal(chunk); err == nil {
+									rewritten = b
+								}
 							}
 						}
+					} else if opts.acc != nil {
+						opts.acc.ingestBytes(data, &ingestScratch)
 					}
-				} else if opts.acc != nil {
-					opts.acc.ingestBytes(data, &ingestScratch)
 				}
 			}
 		}
@@ -466,8 +634,10 @@ func streamCopyWithUsage(w http.ResponseWriter, src io.Reader, onUsage func(in, 
 		// An empty line terminates an SSE event: that is the only point where
 		// the client needs the bytes, so it is the only point we flush.
 		if len(line) == 0 {
-			if err := flushEvent(); err != nil {
-				return err
+			if terminal || br.Buffered() == 0 || len(eventBuf) >= sseCoalesceFlushBytes {
+				if err := flushEvent(); err != nil {
+					return err
+				}
 			}
 			if terminal {
 				if failed {
@@ -482,8 +652,8 @@ func streamCopyWithUsage(w http.ResponseWriter, src io.Reader, onUsage func(in, 
 	if err := flushEvent(); err != nil {
 		return err
 	}
-	if err := scanner.Err(); err != nil {
-		return err
+	if readErr != nil {
+		return readErr
 	}
 	if failed {
 		return errors.New("upstream stream failed")

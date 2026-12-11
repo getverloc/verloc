@@ -130,6 +130,7 @@ func OpenStore(path string) (*Store, error) {
 func (s *Store) migrate() error {
 	stmts := []string{
 		`PRAGMA journal_mode=WAL`,
+		`PRAGMA synchronous=NORMAL`,
 		`PRAGMA busy_timeout=5000`,
 		`CREATE TABLE IF NOT EXISTS requests (
 		 seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, request_id TEXT NOT NULL,

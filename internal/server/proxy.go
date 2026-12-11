@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -22,17 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 )
-
-var hopByHop = map[string]bool{
-	"Connection":          true,
-	"Keep-Alive":          true,
-	"Proxy-Authenticate":  true,
-	"Proxy-Authorization": true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Transfer-Encoding":   true,
-	"Upgrade":             true,
-}
 
 // maxSSELineBytes bounds a single SSE line. bufio.Scanner returns ErrTooLong
 // past the limit, which would abort an otherwise healthy stream, so this is
@@ -276,11 +264,10 @@ type Server struct {
 	activeHedges   atomic.Int64
 	keepWarmMu     sync.Mutex
 	keepWarmCancel context.CancelFunc
+	admissionState atomic.Uint64 // low 32 bits: active, high 32 bits: queued
 	admissionOnce  sync.Once
 	admissionMu    sync.Mutex
 	admissionWake  chan struct{}
-	active         int
-	queued         int
 }
 
 func (s *Server) maxConcurrentHedges(limits GatewayLimits) int64 {
@@ -542,17 +529,47 @@ func (s *Server) admissionLimits(fallback GatewayLimits) GatewayLimits {
 	return fallback
 }
 
+const admissionQueuedUnit = uint64(1) << 32
+
+func (s *Server) admissionActive() int { return int(uint32(s.admissionState.Load())) }
+func (s *Server) admissionQueued() int { return int(s.admissionState.Load() >> 32) }
+
 func (s *Server) releaseGateway() {
-	s.admissionMu.Lock()
-	s.active--
-	if s.queued > 0 {
+	// Single-word atomic decrement totally orders with waiter CAS incrementing
+	// queued while holding admissionMu, so no wakeup can be lost.
+	prev := s.admissionState.Add(^uint64(0))
+	if (prev >> 32) > 0 {
+		s.initGateway()
+		s.admissionMu.Lock()
 		close(s.admissionWake)
 		s.admissionWake = make(chan struct{})
+		s.admissionMu.Unlock()
 	}
-	s.admissionMu.Unlock()
+}
+
+func (s *Server) tryAcquireActive(maxInFlight int) bool {
+	for {
+		st := s.admissionState.Load()
+		if int(uint32(st)) >= maxInFlight {
+			return false
+		}
+		if s.admissionState.CompareAndSwap(st, st+1) {
+			return true
+		}
+	}
 }
 
 func (s *Server) acquireGateway(ctx context.Context, limits GatewayLimits) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.shuttingDown.Load() {
+		return errors.New("gateway shutting down")
+	}
+	limits = s.admissionLimits(limits)
+	if s.tryAcquireActive(limits.MaxInFlight) {
+		return nil
+	}
 	s.initGateway()
 	s.admissionMu.Lock()
 	limits = s.admissionLimits(limits)
@@ -564,21 +581,36 @@ func (s *Server) acquireGateway(ctx context.Context, limits GatewayLimits) error
 		s.admissionMu.Unlock()
 		return errors.New("gateway shutting down")
 	}
-	if s.active < limits.MaxInFlight {
-		s.active++
-		s.admissionMu.Unlock()
-		return nil
+	for {
+		st := s.admissionState.Load()
+		if int(uint32(st)) < limits.MaxInFlight {
+			if s.admissionState.CompareAndSwap(st, st+1) {
+				s.admissionMu.Unlock()
+				return nil
+			}
+			continue
+		}
+		if int(st>>32) >= limits.MaxQueued {
+			s.admissionMu.Unlock()
+			return errors.New("gateway queue full")
+		}
+		if s.admissionState.CompareAndSwap(st, st+admissionQueuedUnit) {
+			break
+		}
 	}
-	if s.queued >= limits.MaxQueued {
-		s.admissionMu.Unlock()
-		return errors.New("gateway queue full")
-	}
-	s.queued++
+	wake := s.admissionWake
 	s.admissionMu.Unlock()
-	defer func() { s.admissionMu.Lock(); s.queued--; s.admissionMu.Unlock() }()
+	defer s.admissionState.Add(^uint64(admissionQueuedUnit - 1))
 	timer := time.NewTimer(time.Duration(limits.QueueTimeoutSeconds) * time.Second)
 	defer timer.Stop()
 	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return errors.New("gateway queue timeout")
+		case <-wake:
+		}
 		s.admissionMu.Lock()
 		if s.shuttingDown.Load() {
 			s.admissionMu.Unlock()
@@ -589,20 +621,12 @@ func (s *Server) acquireGateway(ctx context.Context, limits GatewayLimits) error
 			return ctx.Err()
 		}
 		limits = s.admissionLimits(limits)
-		if s.active < limits.MaxInFlight {
-			s.active++
+		if s.tryAcquireActive(limits.MaxInFlight) {
 			s.admissionMu.Unlock()
 			return nil
 		}
-		wake := s.admissionWake
+		wake = s.admissionWake
 		s.admissionMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return errors.New("gateway queue timeout")
-		case <-wake:
-		}
 	}
 }
 
@@ -618,7 +642,9 @@ func proxyError(w http.ResponseWriter, status int, message string) {
 // connection (appending JSON to a half-written body would corrupt it).
 type trackingResponseWriter struct {
 	http.ResponseWriter
-	wrote bool
+	rc      *http.ResponseController
+	wrote   bool
+	noFlush bool
 }
 
 // Unwrap lets http.ResponseController reach SetReadDeadline/SetWriteDeadline
@@ -638,9 +664,15 @@ func (w *trackingResponseWriter) Write(p []byte) (int, error) {
 // FlushError keeps the streaming path's interface check working through the
 // wrapper; without it a wrapped writer silently loses per-chunk flushing.
 func (w *trackingResponseWriter) FlushError() error {
-	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(time.Minute))
-	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if w.noFlush {
+		return nil
+	}
+	if w.rc == nil {
+		w.rc = http.NewResponseController(w.ResponseWriter)
+	}
+	err := w.rc.Flush()
 	if errors.Is(err, http.ErrNotSupported) {
+		w.noFlush = true
 		return nil
 	}
 	return err
@@ -905,7 +937,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(time.Duration(limits.QueueTimeoutSeconds) * time.Second))
 	r.Body = http.MaxBytesReader(tw.ResponseWriter, r.Body, limits.MaxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readRequestBody(r.Body, r.ContentLength, limits.MaxBodyBytes)
 	_ = r.Body.Close()
 	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -1126,17 +1158,32 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 			idleTimeout := time.Duration(limits.StreamIdleTimeoutSeconds) * time.Second
 			idle := newIdleReader(resp.Body, idleTimeout, cancel)
 			absTimer := time.AfterFunc(maxPost200Duration, cancel)
-			sb, rerr := readSpillBody(io.LimitReader(idle, maxNonStreamBody+1))
+			sb, rerr := readSpillBodyWithHint(io.LimitReader(idle, maxNonStreamBody+1), resp.ContentLength)
 			absTimer.Stop()
 			_ = idle.Close()
 			err := rerr
-			if err == nil && (sb.size > maxNonStreamBody || !sb.validJSON()) {
-				err = errors.New("incomplete upstream response")
+			var body []byte
+			var usageParsed bool
+			var tokIn, tokOut, tokCache uint64
+			var usageKnown bool
+			spilled := sb.file != nil && endpoint != "/systemone" && b.stripReasoning
+			if err == nil {
+				if sb.size > maxNonStreamBody {
+					err = errors.New("incomplete upstream response")
+				} else if sb.file == nil && endpoint != "/systemone" {
+					body = sb.mem
+					var valid bool
+					valid, tokIn, tokOut, tokCache, usageKnown = validateAndExtractUsage(body)
+					if !valid {
+						err = errors.New("incomplete upstream response")
+					}
+					usageParsed = true
+				} else if !sb.validJSON() {
+					err = errors.New("incomplete upstream response")
+				}
 			}
 			cancel()
-			var body []byte
-			spilled := sb.file != nil && endpoint != "/systemone" && b.stripReasoning
-			if err == nil && !spilled {
+			if err == nil && !spilled && !usageParsed {
 				body, err = sb.bytes()
 			}
 			if err == nil && endpoint == "/systemone" {
@@ -1154,7 +1201,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 			if spilled {
 				rec.TokIn, rec.TokOut, rec.TokCache, rec.UsageKnown = usageFromReader(sb.reader())
 			} else {
-				rec.TokIn, rec.TokOut, rec.TokCache, rec.UsageKnown = usageOf(body)
+				if usageParsed {
+					rec.TokIn, rec.TokOut, rec.TokCache, rec.UsageKnown = tokIn, tokOut, tokCache, usageKnown
+				} else {
+					rec.TokIn, rec.TokOut, rec.TokCache, rec.UsageKnown = usageOf(body)
+				}
 				if endpoint != "/systemone" && !b.stripReasoning {
 					body = rememberFromResponse(body, s.reasonCache, replay)
 				}
@@ -1329,10 +1380,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, endpoint string
 				return
 			}
 			copyRequestHeaders(req, r)
-			req.Header.Set("X-Request-ID", id)
-			req.Header.Set("Content-Type", "application/json")
+			req.Header["X-Request-Id"] = []string{id}
+			req.Header["Content-Type"] = jsonContentTypeHeader
 			if !b.noAuth {
-				req.Header.Set(b.authHeader, fmt.Sprintf(b.authFormat, ks.Key))
+				b.setAuthHeader(req.Header, ks.Key)
 			}
 			if b.synthesizeCLI {
 				req.Header.Set("User-Agent", "opencode-cli/1.0.0")
@@ -1412,17 +1463,78 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+var (
+	jsonContentTypeHeader     = []string{"application/json"}[:1:1]
+	accelBufferingNoHeader    = []string{"no"}[:1:1]
+	cacheControlNoCacheHeader = []string{"no-cache"}[:1:1]
+)
+
+func isHopByHopHeader(k string) bool {
+	switch len(k) {
+	case 2:
+		return k == "Te"
+	case 7:
+		return k == "Trailer" || k == "Upgrade"
+	case 10:
+		return k == "Connection" || k == "Keep-Alive"
+	case 17:
+		return k == "Transfer-Encoding"
+	case 18:
+		return k == "Proxy-Authenticate"
+	case 19:
+		return k == "Proxy-Authorization"
+	default:
+		return false
+	}
+}
+
+func isCanonicalHeaderKey(k string) bool {
+	if len(k) == 0 {
+		return false
+	}
+	upper := true
+	for i := range len(k) {
+		c := k[i]
+		if c >= 'a' && c <= 'z' {
+			if upper {
+				return false
+			}
+		} else if c >= 'A' && c <= 'Z' {
+			if !upper {
+				return false
+			}
+		} else if c < 0x21 || c > 0x7e {
+			return false
+		}
+		upper = c == '-'
+	}
+	return true
+}
+
+func appendHeaderValues(dst http.Header, k string, vals []string) {
+	if isCanonicalHeaderKey(k) {
+		if existing, ok := dst[k]; !ok {
+			dst[k] = slices.Clone(vals)
+		} else {
+			dst[k] = append(existing, vals...)
+		}
+		return
+	}
+	for _, v := range vals {
+		dst.Add(k, v)
+	}
+}
+
 func copyRequestHeaders(dst *http.Request, src *http.Request) {
-	connVals := src.Header.Values("Connection")
+	dstHdr := dst.Header
+	connVals := src.Header["Connection"]
 	hasConn := len(connVals) > 0
 	for k, vals := range src.Header {
-		if hopByHop[k] || k == "Authorization" || k == "Content-Length" || k == "Accept-Encoding" ||
+		if isHopByHopHeader(k) || k == "Authorization" || k == "Content-Length" || k == "Accept-Encoding" ||
 			k == "Cookie" || k == "X-Api-Key" || k == "X-Csrf-Token" || (hasConn && connectionHeaderValues(connVals, k)) {
 			continue
 		}
-		for _, v := range vals {
-			dst.Header.Add(k, v)
-		}
+		appendHeaderValues(dstHdr, k, vals)
 	}
 }
 
@@ -1438,22 +1550,21 @@ func connectionHeaderValues(connVals []string, name string) bool {
 }
 
 func copyResponseHeaders(w http.ResponseWriter, resp *http.Response, streaming bool) {
-	connVals := resp.Header.Values("Connection")
+	dstHdr := w.Header()
+	connVals := resp.Header["Connection"]
 	hasConn := len(connVals) > 0
 	for k, vals := range resp.Header {
-		if hopByHop[k] || k == "Set-Cookie" || (hasConn && connectionHeaderValues(connVals, k)) {
+		if isHopByHopHeader(k) || k == "Set-Cookie" || (hasConn && connectionHeaderValues(connVals, k)) {
 			continue
 		}
 		if streaming && k == "Content-Length" {
 			continue
 		}
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
+		appendHeaderValues(dstHdr, k, vals)
 	}
 	if streaming {
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.Header().Set("Cache-Control", "no-cache")
+		dstHdr["X-Accel-Buffering"] = accelBufferingNoHeader
+		dstHdr["Cache-Control"] = cacheControlNoCacheHeader
 	}
 }
 
@@ -1500,6 +1611,9 @@ func retryAfterDuration(resp *http.Response) time.Duration {
 func maskKey(k string) string {
 	if len(k) <= 4 {
 		return "****"
+	}
+	if len(k) == 7 && k[0] == '.' && k[1] == '.' && k[2] == '.' {
+		return k
 	}
 	return "..." + k[len(k)-4:]
 }

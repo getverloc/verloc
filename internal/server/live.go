@@ -11,13 +11,23 @@ import (
 // Hub fans out live events to SSE subscribers (the dashboard's live tail,
 // alert toasts). A single background goroutine per subscriber keeps
 // broadcast overhead off the request hot path.
+const hubActiveShards = 64
+
+type hubActiveShard struct {
+	mu     sync.Mutex
+	active map[uint64]activeInference
+	events uint64
+	_      [40]byte // pad to avoid false sharing across adjacent shards
+}
+
 type Hub struct {
-	mu       sync.Mutex
+	mu       sync.Mutex // lock order: always acquire mu before any shard.mu (0..hubActiveShards-1)
 	subs     map[chan map[string]any]bool
 	subCount atomic.Int32
 	closed   bool
-	active   map[uint64]activeInference
-	revision uint64
+	revision uint64 // synchronized from sum(shards[i].events) on 0->1 Subscribe transition
+	nextID   atomic.Uint64
+	shards   [hubActiveShards]hubActiveShard
 }
 
 func NewHub() *Hub {
@@ -48,39 +58,95 @@ func (s *Server) trackInference(endpoint string, next http.HandlerFunc) http.Han
 	}
 }
 
+func (h *Hub) syncRevisionLocked() uint64 {
+	var total uint64
+	for i := range h.shards {
+		sh := &h.shards[i]
+		sh.mu.Lock()
+		total += sh.events
+		sh.mu.Unlock()
+	}
+	h.revision = total
+	return total
+}
+
 func (h *Hub) startSnapshot() inFlightSnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	snapshot := inFlightSnapshot{Revision: h.revision, Active: make([]activeInference, 0, len(h.active))}
-	for _, request := range h.active {
-		snapshot.Active = append(snapshot.Active, request)
+	for i := range h.shards {
+		h.shards[i].mu.Lock()
 	}
-	return snapshot
+	var total uint64
+	count := 0
+	for i := range h.shards {
+		total += h.shards[i].events
+		count += len(h.shards[i].active)
+	}
+	active := make([]activeInference, 0, count)
+	for i := range h.shards {
+		for _, request := range h.shards[i].active {
+			active = append(active, request)
+		}
+		h.shards[i].mu.Unlock()
+	}
+	return inFlightSnapshot{Revision: total, Active: active}
 }
 
 func (h *Hub) beginInference(endpoint string) uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.revision++
-	request := activeInference{ID: h.revision, Endpoint: endpoint, StartedAt: time.Now().UnixMilli()}
-	if h.active == nil {
-		h.active = make(map[uint64]activeInference)
+	id := h.nextID.Add(1)
+	request := activeInference{ID: id, Endpoint: endpoint, StartedAt: time.Now().UnixMilli()}
+	sh := &h.shards[id&(hubActiveShards-1)]
+	if h.subCount.Load() == 0 {
+		sh.mu.Lock()
+		if h.subCount.Load() == 0 {
+			if sh.active == nil {
+				sh.active = make(map[uint64]activeInference)
+			}
+			sh.active[id] = request
+			sh.events++
+			sh.mu.Unlock()
+			return id
+		}
+		sh.mu.Unlock()
 	}
-	h.active[request.ID] = request
+	h.mu.Lock()
+	sh.mu.Lock()
+	if sh.active == nil {
+		sh.active = make(map[uint64]activeInference)
+	}
+	sh.active[id] = request
+	sh.events++
+	sh.mu.Unlock()
 	if len(h.subs) > 0 {
+		h.revision++
 		h.broadcastLocked(map[string]any{"type": "request_start", "revision": h.revision, "request": request})
 	}
-	return request.ID
+	h.mu.Unlock()
+	return id
 }
 
 func (h *Hub) finishInference(id uint64) {
+	sh := &h.shards[id&(hubActiveShards-1)]
+	if h.subCount.Load() == 0 {
+		sh.mu.Lock()
+		if h.subCount.Load() == 0 {
+			delete(sh.active, id)
+			sh.events++
+			sh.mu.Unlock()
+			return
+		}
+		sh.mu.Unlock()
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.active, id)
-	h.revision++
+	sh.mu.Lock()
+	delete(sh.active, id)
+	sh.events++
+	sh.mu.Unlock()
 	if len(h.subs) > 0 {
+		h.revision++
 		h.broadcastLocked(map[string]any{"type": "request_complete", "revision": h.revision, "id": id})
 	}
+	h.mu.Unlock()
 }
 
 // maxHubSubscribers bounds concurrent SSE subscribers. Each one costs a
@@ -106,8 +172,13 @@ func (h *Hub) Subscribe() chan map[string]any {
 	if h.closed || len(h.subs) >= maxHubSubscribers {
 		close(ch)
 	} else {
+		wereEmpty := len(h.subs) == 0
 		h.subs[ch] = true
 		h.subCount.Store(int32(len(h.subs)))
+		if wereEmpty {
+			// Barrier: drain any in-progress lockless-of-h.mu shard update and align revision.
+			h.syncRevisionLocked()
+		}
 	}
 	h.mu.Unlock()
 	return ch

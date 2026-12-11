@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -14,6 +13,107 @@ import (
 // a flat output array of Items (reasoning / message / function_call), a
 // convenience output_text, and usage under input/output token names.
 // ---------------------------------------------------------------------------
+
+type responsesIncompleteDetail struct {
+	Reason string `json:"reason"`
+}
+
+type responsesInputTokensDetails struct {
+	CachedTokens uint64 `json:"cached_tokens"`
+}
+
+type responsesOutputTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
+type responsesUsageOut struct {
+	InputTokens         uint64                       `json:"input_tokens"`
+	InputTokensDetails  responsesInputTokensDetails  `json:"input_tokens_details"`
+	OutputTokens        uint64                       `json:"output_tokens"`
+	OutputTokensDetails responsesOutputTokensDetails `json:"output_tokens_details"`
+	TotalTokens         uint64                       `json:"total_tokens"`
+}
+
+type responsesSummaryTextOut struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type responsesReasoningOut struct {
+	Type    string                    `json:"type"`
+	ID      string                    `json:"id"`
+	Status  string                    `json:"status"`
+	Summary []responsesSummaryTextOut `json:"summary"`
+}
+
+type responsesOutputTextOut struct {
+	Type        string     `json:"type"`
+	Text        string     `json:"text"`
+	Annotations []struct{} `json:"annotations"`
+	Logprobs    []struct{} `json:"logprobs"`
+}
+
+type responsesRefusalOut struct {
+	Type    string `json:"type"`
+	Refusal string `json:"refusal"`
+}
+
+type responsesMessageOut struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Role    string `json:"role"`
+	Content []any  `json:"content"`
+}
+
+type responsesFunctionCallOut struct {
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type responsesTextFormatOut struct {
+	Type string `json:"type"`
+}
+
+type responsesTextConfigOut struct {
+	Format responsesTextFormatOut `json:"format"`
+}
+
+type responsesObjectOut struct {
+	ID                 string                     `json:"id"`
+	Object             string                     `json:"object"`
+	CreatedAt          int64                      `json:"created_at"`
+	Status             string                     `json:"status"`
+	Error              *struct{}                  `json:"error"`
+	IncompleteDetails  *responsesIncompleteDetail `json:"incomplete_details"`
+	Instructions       *string                    `json:"instructions"`
+	MaxOutputTokens    *uint64                    `json:"max_output_tokens"`
+	Model              string                     `json:"model"`
+	Output             []any                      `json:"output"`
+	OutputText         string                     `json:"output_text"`
+	ParallelToolCalls  bool                       `json:"parallel_tool_calls"`
+	PreviousResponseID *string                    `json:"previous_response_id"`
+	Store              bool                       `json:"store"`
+	Temperature        float64                    `json:"temperature"`
+	Text               responsesTextConfigOut     `json:"text"`
+	ToolChoice         string                     `json:"tool_choice"`
+	Tools              []struct{}                 `json:"tools"`
+	TopP               float64                    `json:"top_p"`
+	Truncation         string                     `json:"truncation"`
+	Metadata           struct{}                   `json:"metadata"`
+	Usage              *responsesUsageOut         `json:"usage,omitempty"`
+}
+
+var (
+	emptyJSONStructSlice      = []struct{}{}
+	incompleteMaxOutputTokens = &responsesIncompleteDetail{Reason: "max_output_tokens"}
+	incompleteContentFilter   = &responsesIncompleteDetail{Reason: "content_filter"}
+	defaultResponsesTextCfg   = responsesTextConfigOut{Format: responsesTextFormatOut{Type: "text"}}
+)
 
 // responsesStatus maps a chat finish_reason onto the Responses status field.
 func responsesStatus(finish *string) string {
@@ -28,113 +128,80 @@ func responsesStatus(finish *string) string {
 }
 
 // responsesFinishDetail fills incomplete_details when status is incomplete.
-func responsesFinishDetail(finish *string) map[string]any {
+func responsesFinishDetail(finish *string) *responsesIncompleteDetail {
 	if finish == nil {
 		return nil
 	}
 	switch *finish {
 	case "length":
-		return map[string]any{"reason": "max_output_tokens"}
+		return incompleteMaxOutputTokens
 	case "content_filter":
-		return map[string]any{"reason": "content_filter"}
+		return incompleteContentFilter
 	}
 	return nil
 }
 
 // responsesUsage converts chat token counts to the Responses naming. A nil
 // result means usage was not reported: unknown must never be rendered as zero.
-func responsesUsage(in, out, cache uint64, known bool) map[string]any {
+func responsesUsage(in, out, cache uint64, known bool) *responsesUsageOut {
 	if !known {
 		return nil
 	}
-	total := in + out
-	return map[string]any{
-		"input_tokens":         in,
-		"input_tokens_details": map[string]any{"cached_tokens": cache},
-		"output_tokens":        out,
-		"output_tokens_details": map[string]any{
-			"reasoning_tokens": 0,
-		},
-		"total_tokens": total,
+	return &responsesUsageOut{
+		InputTokens:        in,
+		InputTokensDetails: responsesInputTokensDetails{CachedTokens: cache},
+		OutputTokens:       out,
+		TotalTokens:        in + out,
 	}
 }
 
 // openAIToResponses converts a complete chat-completions body into a Responses
 // object. model is the agent-facing model id, not the upstream one.
 func openAIToResponses(body []byte, model string) ([]byte, error) {
-	var resp struct {
-		ID      string `json:"id"`
-		Created int64  `json:"created"`
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Role      string          `json:"role"`
-				Content   json.RawMessage `json:"content"`
-				Refusal   string          `json:"refusal"`
-				Reason    string          `json:"reasoning_content"`
-				Reason2   string          `json:"reasoning"`
-				ToolCalls []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason *string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage *struct {
-			PromptTokens        uint64 `json:"prompt_tokens"`
-			CompletionTokens    uint64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens uint64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-	}
+	var resp openAICompletionResp
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, errors.New("invalid upstream response")
 	}
 	if len(resp.Choices) == 0 {
 		return nil, errors.New("upstream response has no choices")
 	}
-	choice := resp.Choices[0]
-	msg := choice.Message
+	choice := &resp.Choices[0]
+	msg := &choice.Message
 
-	output := make([]any, 0, 3)
+	output := make([]any, 0, 2+len(msg.ToolCalls))
 	// Reasoning first, matching the documented item order.
 	reasoning := msg.Reason
 	if reasoning == "" {
 		reasoning = msg.Reason2
 	}
 	if reasoning != "" {
-		output = append(output, map[string]any{
-			"type":   "reasoning",
-			"id":     "rs_" + randomUUID(),
-			"status": "completed",
-			"summary": []any{map[string]any{
-				"type": "summary_text",
-				"text": reasoning,
-			}},
+		output = append(output, responsesReasoningOut{
+			Type:    "reasoning",
+			ID:      "rs_" + randomUUID(),
+			Status:  "completed",
+			Summary: []responsesSummaryTextOut{{Type: "summary_text", Text: reasoning}},
 		})
 	}
 	text := responsesTextOf(msg.Content, msg.Refusal)
 	// A tool-call-only turn has no message item, matching chat.
 	if text != "" || len(msg.ToolCalls) == 0 {
-		content := []any{map[string]any{
-			"type":        "output_text",
-			"text":        text,
-			"annotations": []any{},
-			"logprobs":    []any{},
-		}}
+		var content []any
 		if msg.Refusal != "" && text == msg.Refusal {
-			content = []any{map[string]any{"type": "refusal", "refusal": msg.Refusal}}
+			content = []any{responsesRefusalOut{Type: "refusal", Refusal: msg.Refusal}}
+		} else {
+			content = []any{responsesOutputTextOut{
+				Type:        "output_text",
+				Text:        text,
+				Annotations: emptyJSONStructSlice,
+				Logprobs:    emptyJSONStructSlice,
+			}}
 		}
-		output = append(output, map[string]any{
-			"type":    "message",
-			"id":      "msg_" + randomUUID(),
-			"status":  "completed",
-			"role":    "assistant",
-			"content": content,
+		output = append(output, responsesMessageOut{
+			Type:    "message",
+			ID:      "msg_" + randomUUID(),
+			Status:  "completed",
+			Role:    "assistant",
+			Content: content,
 		})
 	}
 	for _, tc := range msg.ToolCalls {
@@ -142,13 +209,13 @@ func openAIToResponses(body []byte, model string) ([]byte, error) {
 		if args == "" {
 			args = "{}"
 		}
-		output = append(output, map[string]any{
-			"type":      "function_call",
-			"id":        "fc_" + randomUUID(),
-			"status":    "completed",
-			"call_id":   tc.ID,
-			"name":      tc.Function.Name,
-			"arguments": args,
+		output = append(output, responsesFunctionCallOut{
+			Type:      "function_call",
+			ID:        "fc_" + randomUUID(),
+			Status:    "completed",
+			CallID:    tc.ID,
+			Name:      tc.Function.Name,
+			Arguments: args,
 		})
 	}
 
@@ -156,71 +223,66 @@ func openAIToResponses(body []byte, model string) ([]byte, error) {
 	if created == 0 {
 		created = time.Now().Unix()
 	}
-	out := map[string]any{
-		"id":                 "resp_" + resp.ID,
-		"object":             "response",
-		"created_at":         created,
-		"status":             responsesStatus(choice.FinishReason),
-		"error":              nil,
-		"incomplete_details": responsesFinishDetail(choice.FinishReason),
-		"instructions":       nil,
-		"max_output_tokens":  nil,
-		"model":              model,
-		"output":             output,
-		"output_text":        text,
+	out := responsesObjectOut{
+		ID:                "resp_" + resp.ID,
+		Object:            "response",
+		CreatedAt:         created,
+		Status:            responsesStatus(choice.FinishReason),
+		IncompleteDetails: responsesFinishDetail(choice.FinishReason),
+		Model:             model,
+		Output:            output,
+		OutputText:        text,
 		// The gateway keeps no server-side response state, so these are
 		// reported honestly rather than echoed from the request.
-		"parallel_tool_calls":  true,
-		"previous_response_id": nil,
-		"store":                false,
-		"temperature":          1.0,
-		"text":                 map[string]any{"format": map[string]any{"type": "text"}},
-		"tool_choice":          "auto",
-		"tools":                []any{},
-		"top_p":                1.0,
-		"truncation":           "disabled",
-		"metadata":             map[string]any{},
+		ParallelToolCalls: true,
+		Store:             false,
+		Temperature:       1.0,
+		Text:              defaultResponsesTextCfg,
+		ToolChoice:        "auto",
+		Tools:             emptyJSONStructSlice,
+		TopP:              1.0,
+		Truncation:        "disabled",
 	}
 	if resp.Usage != nil {
-		out["usage"] = responsesUsage(
+		out.Usage = responsesUsage(
 			resp.Usage.PromptTokens,
 			resp.Usage.CompletionTokens,
 			resp.Usage.PromptTokensDetails.CachedTokens,
 			true,
 		)
 	}
-	return json.Marshal(out)
+	return json.Marshal(&out)
 }
 
 // responsesTextOf flattens a chat message content value (string or part array)
 // into plain text, falling back to the refusal field.
 func responsesTextOf(content json.RawMessage, refusal string) string {
-	var text strings.Builder
-	if len(content) > 0 && string(content) != "null" {
-		var s string
-		if json.Unmarshal(content, &s) == nil {
-			text.WriteString(s)
-		} else {
-			var parts []struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Refusal string `json:"refusal"`
-			}
-			if json.Unmarshal(content, &parts) == nil {
-				for _, p := range parts {
-					if p.Text != "" {
-						text.WriteString(p.Text)
-					} else if p.Refusal != "" {
-						text.WriteString(p.Refusal)
-					}
+	var text string
+	switch firstJSONByte(content) {
+	case '"':
+		text, _ = unmarshalJSONString(content)
+	case '[':
+		var parts []struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Refusal string `json:"refusal"`
+		}
+		if json.Unmarshal(content, &parts) == nil {
+			var acc textAccumulator
+			for _, p := range parts {
+				if p.Text != "" {
+					acc.add(p.Text)
+				} else if p.Refusal != "" {
+					acc.add(p.Refusal)
 				}
 			}
+			text = acc.string()
 		}
 	}
-	if text.Len() == 0 && refusal != "" {
+	if text == "" && refusal != "" {
 		return refusal
 	}
-	return text.String()
+	return text
 }
 
 // responsesErrorEnvelope is the error body Responses clients expect. It keeps

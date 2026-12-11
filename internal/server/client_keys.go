@@ -23,6 +23,34 @@ type ClientIdentity struct {
 	AllowedModels []string
 	TPM           int
 	authHash      [32]byte
+	indexed       bool
+	allowAll      bool
+	allowedSet    map[string]struct{}
+}
+
+func newClientIdentity(id, name string, allowed []string, tpm int, authHash [32]byte) *ClientIdentity {
+	ci := &ClientIdentity{
+		ID:            id,
+		Name:          name,
+		AllowedModels: allowed,
+		TPM:           tpm,
+		authHash:      authHash,
+		indexed:       true,
+	}
+	for _, m := range allowed {
+		if m == "*" {
+			ci.allowAll = true
+			return ci
+		}
+	}
+	if len(allowed) > 8 {
+		set := make(map[string]struct{}, len(allowed))
+		for _, m := range allowed {
+			set[m] = struct{}{}
+		}
+		ci.allowedSet = set
+	}
+	return ci
 }
 
 // AllowsModel reports whether the key may use the given model. Access must
@@ -33,6 +61,15 @@ type ClientIdentity struct {
 func (c *ClientIdentity) AllowsModel(id string) bool {
 	if c == nil {
 		return false
+	}
+	if c.indexed {
+		if c.allowAll {
+			return true
+		}
+		if c.allowedSet != nil {
+			_, ok := c.allowedSet[id]
+			return ok
+		}
 	}
 	for _, allowed := range c.AllowedModels {
 		if allowed == "*" || allowed == id {
@@ -141,7 +178,7 @@ func (s *Security) loadClientKeys() error {
 		}
 		record := &clientKeyRecord{view: view, usage: newClientUsage(), revocationPersisted: view.RevokedAt != 0}
 		copy(record.hash[:], hash)
-		record.identity = &ClientIdentity{ID: view.ID, Name: view.Name, AllowedModels: view.AllowedModels, TPM: view.TPM, authHash: record.hash}
+		record.identity = newClientIdentity(view.ID, view.Name, view.AllowedModels, view.TPM, record.hash)
 		s.clients[view.ID] = record
 		if view.RevokedAt == 0 {
 			s.keys[record.hash] = record
@@ -168,7 +205,7 @@ func clientCredential(r *http.Request) (string, bool) {
 	} else if len(values) > 1 {
 		return "", false
 	}
-	xkey := r.Header.Get("x-api-key")
+	xkey := r.Header.Get("X-Api-Key")
 	if bearer != "" && xkey != "" && bearer != xkey {
 		return "", false
 	}
@@ -190,7 +227,9 @@ func (s *Security) ClientMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "valid client API key required")
 			return
 		}
-		hash := sha256.Sum256([]byte(key))
+		var rawKey [47]byte
+		copy(rawKey[:], key)
+		hash := sha256.Sum256(rawKey[:])
 		var identity *ClientIdentity
 		if snap := s.keysSnap.Load(); snap != nil {
 			if record := (*snap)[hash]; record != nil && subtle.ConstantTimeCompare(record.hash[:], hash[:]) == 1 && record.view.RevokedAt == 0 && (record.view.ExpiresAt == 0 || record.view.ExpiresAt > time.Now().UnixMilli()) {
@@ -318,7 +357,7 @@ func (s *Security) handleClientKeyCreate(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, "client key creation failed")
 		return
 	}
-	record := &clientKeyRecord{view: view, hash: hash, usage: newClientUsage(), identity: &ClientIdentity{ID: view.ID, Name: view.Name, AllowedModels: view.AllowedModels, TPM: view.TPM, authHash: hash}}
+	record := &clientKeyRecord{view: view, hash: hash, usage: newClientUsage(), identity: newClientIdentity(view.ID, view.Name, view.AllowedModels, view.TPM, hash)}
 	s.mu.Lock()
 	s.clients[view.ID] = record
 	s.keys[hash] = record
@@ -379,7 +418,7 @@ func (s *Security) handleClientKeyEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	record := &clientKeyRecord{view: view, hash: old.hash, usage: old.usage, identity: &ClientIdentity{ID: view.ID, Name: view.Name, AllowedModels: view.AllowedModels, TPM: view.TPM, authHash: old.hash}}
+	record := &clientKeyRecord{view: view, hash: old.hash, usage: old.usage, identity: newClientIdentity(view.ID, view.Name, view.AllowedModels, view.TPM, old.hash)}
 	s.clients[view.ID], s.keys[record.hash] = record, record
 	s.publishKeysLocked()
 	s.mu.Unlock()
@@ -431,7 +470,7 @@ func (s *Security) handleClientKeyRotate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.mu.Lock()
-	record := &clientKeyRecord{view: view, hash: hash, usage: old.usage, identity: &ClientIdentity{ID: view.ID, Name: view.Name, AllowedModels: view.AllowedModels, TPM: view.TPM, authHash: hash}}
+	record := &clientKeyRecord{view: view, hash: hash, usage: old.usage, identity: newClientIdentity(view.ID, view.Name, view.AllowedModels, view.TPM, hash)}
 	delete(s.keys, old.hash)
 	s.keys[hash], s.clients[view.ID] = record, record
 	s.publishKeysLocked()
@@ -580,28 +619,34 @@ func (s *Security) acquireClientAt(r *http.Request, model string, tokenReservati
 			usage.requests, usage.tokens = 0, 0
 		}
 	}
-	inWindow := now.Sub(usage.window)
-	if inWindow < 0 {
-		inWindow = 0
-	}
-	prevWeight := float64(time.Minute-inWindow) / float64(time.Minute)
-	if prevWeight < 0 {
-		prevWeight = 0
-	}
-	effectiveRequests := saturatingTokenAdd(usage.requests, uint64(math.Ceil(float64(usage.prevRequests)*prevWeight)))
-	effectiveTokens := saturatingTokenAdd(usage.tokens, uint64(math.Ceil(float64(usage.prevTokens)*prevWeight)))
-
-	retryAfter := max(1, int(usage.window.Add(time.Minute).Sub(now).Seconds())+1)
 	if record.view.MaxConcurrent > 0 && usage.active >= uint64(record.view.MaxConcurrent) {
 		return nil, &PolicyError{Status: 429, Message: "client concurrency limit reached", RetryAfter: 1}
 	}
-	if record.view.RPM > 0 && effectiveRequests >= uint64(record.view.RPM) {
-		ra := slidingRetryAfter(usage.requests, usage.prevRequests, uint64(record.view.RPM), 1, inWindow, retryAfter)
-		return nil, &PolicyError{Status: 429, Message: "client request rate limit reached", RetryAfter: ra}
-	}
-	if inference && record.view.TPM > 0 && (tokenReservation > uint64(record.view.TPM) || effectiveTokens > uint64(record.view.TPM)-tokenReservation) {
-		ra := slidingRetryAfter(usage.tokens, usage.prevTokens, uint64(record.view.TPM), tokenReservation, inWindow, retryAfter)
-		return nil, &PolicyError{Status: 429, Message: "client token rate limit reached", RetryAfter: ra}
+	if record.view.RPM > 0 || (inference && record.view.TPM > 0) {
+		inWindow := max(0, now.Sub(usage.window))
+		effectiveRequests := usage.requests
+		effectiveTokens := usage.tokens
+		if usage.prevRequests > 0 || usage.prevTokens > 0 {
+			prevWeight := float64(time.Minute-inWindow) / float64(time.Minute)
+			if prevWeight > 0 {
+				if usage.prevRequests > 0 {
+					effectiveRequests = saturatingTokenAdd(usage.requests, uint64(math.Ceil(float64(usage.prevRequests)*prevWeight)))
+				}
+				if usage.prevTokens > 0 {
+					effectiveTokens = saturatingTokenAdd(usage.tokens, uint64(math.Ceil(float64(usage.prevTokens)*prevWeight)))
+				}
+			}
+		}
+		if record.view.RPM > 0 && effectiveRequests >= uint64(record.view.RPM) {
+			retryAfter := max(1, int(usage.window.Add(time.Minute).Sub(now).Seconds())+1)
+			ra := slidingRetryAfter(usage.requests, usage.prevRequests, uint64(record.view.RPM), 1, inWindow, retryAfter)
+			return nil, &PolicyError{Status: 429, Message: "client request rate limit reached", RetryAfter: ra}
+		}
+		if inference && record.view.TPM > 0 && (tokenReservation > uint64(record.view.TPM) || effectiveTokens > uint64(record.view.TPM)-tokenReservation) {
+			retryAfter := max(1, int(usage.window.Add(time.Minute).Sub(now).Seconds())+1)
+			ra := slidingRetryAfter(usage.tokens, usage.prevTokens, uint64(record.view.TPM), tokenReservation, inWindow, retryAfter)
+			return nil, &PolicyError{Status: 429, Message: "client token rate limit reached", RetryAfter: ra}
+		}
 	}
 	usage.requests = saturatingTokenAdd(usage.requests, 1)
 	usage.tokens = saturatingTokenAdd(usage.tokens, tokenReservation)

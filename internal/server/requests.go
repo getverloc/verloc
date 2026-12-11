@@ -100,13 +100,12 @@ func (f RequestFilter) where(rollup bool) (string, []any) {
 		args = append(args, f.Status)
 	}
 	if f.Q != "" {
+		q := strings.ToLower(f.Q)
 		search := `instr(lower(model),?)>0 OR instr(lower(upstream),?)>0 OR instr(lower(backend),?)>0 OR instr(lower(client_name),?)>0 OR instr(lower(client_key_id),?)>0`
-		for range 5 {
-			args = append(args, strings.ToLower(f.Q))
-		}
+		args = append(args, q, q, q, q, q)
 		if !rollup {
 			search += ` OR instr(lower(request_id),?)>0`
-			args = append(args, strings.ToLower(f.Q))
+			args = append(args, q)
 		}
 		terms = append(terms, "("+search+")")
 	}
@@ -401,10 +400,11 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter) (RequestPage, err
 		return out, err
 	}
 	defer rows.Close()
+	out.Requests = make([]ReqRecord, 0, min(limit, 100))
 	var lastTS, lastSeq int64
+	var raw sql.RawBytes
 	for rows.Next() {
 		var ts, seq int64
-		var raw string
 		if err = rows.Scan(&ts, &seq, &raw); err != nil {
 			return out, err
 		}
@@ -413,7 +413,7 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter) (RequestPage, err
 			break
 		}
 		var r ReqRecord
-		if err = json.Unmarshal([]byte(raw), &r); err != nil {
+		if err = json.Unmarshal(raw, &r); err != nil {
 			return out, err
 		}
 		out.Requests = append(out.Requests, sanitizeRecord(r))
