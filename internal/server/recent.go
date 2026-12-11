@@ -104,7 +104,7 @@ func sanitizeRecord(r ReqRecord) ReqRecord {
 
 func safeOutcome(v string, ok bool) string {
 	switch v {
-	case "completed", "error", "canceled", "interrupted", "rejected", "timeout", "upstream_error", "client_error", "success", "idle_timeout", "invalid_request", "body_too_large", "unavailable", "model_unavailable", "provider_disabled", "policy_rejected", "overloaded", "upstream_rejected", "retry_budget_exhausted":
+	case "completed", "cache_hit", "error", "canceled", "interrupted", "rejected", "timeout", "upstream_error", "client_error", "success", "idle_timeout", "invalid_request", "body_too_large", "unavailable", "model_unavailable", "provider_disabled", "policy_rejected", "overloaded", "upstream_rejected", "retry_budget_exhausted":
 		return v
 	}
 	if ok {

@@ -426,7 +426,7 @@ func requestFilter(values url.Values) (RequestFilter, error) {
 	f := RequestFilter{Model: values.Get("model"), Backend: values.Get("backend"), ClientKeyID: values.Get("client_key_id"), Status: values.Get("status"), Q: values.Get("q"), Cursor: values.Get("cursor"), Limit: 100}
 	f.Endpoint = values.Get("endpoint")
 	switch f.Endpoint {
-	case "", "unknown", "chat", "responses", "systemone", "embeddings", "images", "images/generations", "images/edits", "audio/speech", "audio/transcriptions":
+	case "", "unknown", "chat", "messages", "responses", "systemone", "embeddings", "images", "images/generations", "images/edits", "audio/speech", "audio/transcriptions":
 	default:
 		return f, errors.New("invalid endpoint")
 	}

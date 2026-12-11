@@ -557,3 +557,82 @@ func TestRecordRequestUsesImmutableExplicitCost(t *testing.T) {
 		t.Fatal("unknown pricing must not erase known usage")
 	}
 }
+
+func TestRequestFilterAcceptsMessagesEndpoint(t *testing.T) {
+	f, err := requestFilter(url.Values{"endpoint": {"messages"}})
+	if err != nil {
+		t.Fatalf("requestFilter(messages) error = %v, want nil", err)
+	}
+	if f.Endpoint != "messages" {
+		t.Fatalf("Endpoint = %q, want %q", f.Endpoint, "messages")
+	}
+	if _, err := requestFilter(url.Values{"endpoint": {"messages/bogus"}}); err == nil {
+		t.Fatal("requestFilter(messages/bogus) must fail")
+	}
+
+	st, err := OpenStore(filepath.Join(t.TempDir(), "requests.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	msgRec := analyticsRecord(1000, "req-msg")
+	msgRec.Endpoint = "messages"
+	chatRec := analyticsRecord(2000, "req-chat")
+	chatRec.Endpoint = "chat"
+	st.QueueRequest(msgRec)
+	st.QueueRequest(chatRec)
+	if err := st.flushPending(); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := st.Requests(context.Background(), f)
+	if err != nil {
+		t.Fatalf("Store.Requests(messages): %v", err)
+	}
+	if len(page.Requests) != 1 || page.Requests[0].ID != "req-msg" || page.Requests[0].Endpoint != "messages" {
+		t.Fatalf("unexpected filtered page: %+v", page.Requests)
+	}
+}
+
+func TestSafeOutcomePreservesCacheHit(t *testing.T) {
+	if got := safeOutcome("cache_hit", true); got != "cache_hit" {
+		t.Fatalf("safeOutcome(cache_hit, true) = %q, want %q", got, "cache_hit")
+	}
+	if got := safeOutcome("unknown_value", true); got != "completed" {
+		t.Fatalf("safeOutcome(unknown_value, true) = %q, want %q", got, "completed")
+	}
+	if got := safeOutcome("unknown_value", false); got != "error" {
+		t.Fatalf("safeOutcome(unknown_value, false) = %q, want %q", got, "error")
+	}
+
+	rec := analyticsRecord(1000, "req-cache")
+	rec.Outcome = "cache_hit"
+	if got := sanitizeRecord(rec).Outcome; got != "cache_hit" {
+		t.Fatalf("sanitizeRecord preserved outcome = %q, want %q", got, "cache_hit")
+	}
+
+	rl := NewRecentLog(4)
+	rl.Add(rec)
+	snap := rl.Snapshot(4)
+	if len(snap) != 1 || snap[0].Outcome != "cache_hit" {
+		t.Fatalf("RecentLog snapshot outcome = %+v, want cache_hit", snap)
+	}
+
+	st, err := OpenStore(filepath.Join(t.TempDir(), "cache_outcome.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.QueueRequest(rec)
+	if err := st.flushPending(); err != nil {
+		t.Fatal(err)
+	}
+	page, err := st.Requests(context.Background(), RequestFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("Store.Requests: %v", err)
+	}
+	if len(page.Requests) != 1 || page.Requests[0].Outcome != "cache_hit" {
+		t.Fatalf("persisted request outcome = %+v, want cache_hit", page.Requests)
+	}
+}
